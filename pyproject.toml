@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "datapilot-agent"
+version = "0.1.0"
+description = "Controllable e-commerce Text-to-SQL analysis agent paired with DataPilot-RL and vLLM."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "pydantic>=2.6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["datapilot_agent*"]

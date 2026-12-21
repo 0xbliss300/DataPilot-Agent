@@ -1,0 +1,20 @@
+# DataPilot-Agent 九组对照评测配置（A~I）
+
+seed: 42
+max_attempts_single: 1
+max_attempts_retry: 3
+
+verification:
+  risk_threshold: 0.5
+  probe_budget_ratio: 0.3
+
+groups:
+  A: { model_version: base, max_attempts: 1, strategy: none }
+  B: { model_version: sft-v1, max_attempts: 1, strategy: none }
+  C: { model_version: grpo-v1, max_attempts: 1, strategy: none }
+  D: { model_version: base, max_attempts: 3, strategy: F }
+  E: { model_version: sft-v1, max_attempts: 3, strategy: F }
+  F: { model_version: grpo-v1, max_attempts: 3, strategy: F }
+  G: { model_version: grpo-single-v1, max_attempts: 1, strategy: none }
+  H: { model_version: grpo-v1, max_attempts: 3, strategy: H, reuse_first_round: C }
+  I: { model_version: grpo-v1, max_attempts: 3, strategy: I, reuse_first_round: C }
