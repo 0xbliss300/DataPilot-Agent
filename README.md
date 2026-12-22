@@ -125,18 +125,7 @@ DataPilot-Agent/
 
 ## 工作原理
 
-```mermaid
-flowchart LR
-    A[用户代理] --> B[SQL 分析智能体]
-    B --> C[模拟客户端返回 SQL]
-    C --> D[校验响应]
-    D --> E{命中缓存？}
-    E -->|是| F[检查结果列数]
-    E -->|否| G[SQLite 只读查询]
-    G --> H[缓存结果]
-    H --> F
-    F -->|通过| I[返回表格]
-```
+![SQL 分析智能体验证模拟响应后，命中缓存时复用结果，未命中时只读查询 SQLite 并缓存结果。列数检查通过后返回表格。](docs/query-flow.svg)
 
 **执行前检查请求和响应。** [中间件](src/datapilot_agent/core/middleware.py)核对请求编号、模型版本和生成状态。响应被截断、请求编号不匹配或 SQL 为空时，流程会在访问数据库前停止。
 
