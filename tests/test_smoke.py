@@ -62,7 +62,7 @@ class TestScaffoldSmoke(unittest.TestCase):
             model_version="grpo-v1",
             dialect="sqlite",
             question="上月净销售额最高的品类",
-            schema="orders(id, category, amount)",
+            schema=["orders(id, category, amount)"],
         )
         resp = GenerateSQLResponse(
             request_id=req.request_id,

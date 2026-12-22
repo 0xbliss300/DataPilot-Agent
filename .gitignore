@@ -16,6 +16,7 @@ dist/
 .venv/
 venv/
 env/
+work_notes/
 
 # Test / lint / type-check caches
 .pytest_cache/
@@ -32,3 +33,6 @@ logs/
 .vscode/
 .idea/
 .DS_Store
+
+AGENTS.md
+reports/demo-trace.jsonl

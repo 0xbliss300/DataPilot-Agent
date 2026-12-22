@@ -1,9 +1,8 @@
-"""Initialize the local e-commerce SQLite demo database."""
+from pathlib import Path
+from datapilot_agent.resource.sqlite_db import initialize
 
-
-def main() -> None:
-    print("Demo DB initializer scaffold ready.")
-
+DB = Path(__file__).resolve().parents[1] / "data/demo.db"
 
 if __name__ == "__main__":
-    main()
+    initialize(DB)
+    print(DB)

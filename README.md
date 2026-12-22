@@ -21,7 +21,7 @@
 
 DataPilot-Agent 由用户代理接收问题，SQL 分析智能体负责调用模型客户端、执行只读查询并返回表格。同一会话重复提交相同请求和 SQL 时，智能体可以直接复用查询结果。换到新会话后，智能体会重新查询。
 
-目前可以在 CPU 上离线运行一个固定的退款案例，查看查询结果、数据库执行次数和请求耗时。演示使用模拟客户端回放预设 SQL，暂不支持自由提问或真实模型推理。
+可以用 OpenAI 或 Anthropic 兼容接口对订单和退款数据自由提问，也可以离线运行固定案例。
 
 ## 查询演示
 
@@ -82,6 +82,27 @@ source=mock request_id=demo-001 executions=1
 
 `executions=1` 表示本次运行实际查询了一次 SQLite。每次启动脚本都会创建新的会话记忆。
 
+### 用模型提问
+
+在项目根目录安装依赖。首次使用时如缺少 `.env`，从 [.env.example](.env.example) 复制。仅编辑本地 `.env`，系统同名环境变量优先。
+
+| 协议 | LLM_PROVIDER | 所需密钥 | 可选调整 |
+| --- | --- | --- | --- |
+| OpenAI Chat Completions | openai | OPENAI_API_KEY | OPENAI_MODEL、OPENAI_BASE_URL |
+| Anthropic Messages | anthropic | ANTHROPIC_API_KEY | ANTHROPIC_MODEL、ANTHROPIC_BASE_URL |
+
+兼容服务按协议选择一行，填写服务商提供的模型名和 API 根地址（通常含 /v1）。客户端自动追加 /chat/completions 或 /messages。仅使用可信地址，密钥会发送到该地址。
+
+```powershell
+python -m pip install -e .
+python -X utf8 scripts/chat.py "按月统计订单数和净销售额，单位为元"
+python -X utf8 scripts/chat.py
+```
+
+交互模式输入 exit 退出。每个问题独立处理。演示库中 2025 年 3 月有 2 单、净销售额 135 元，4 月有 1 单、净销售额 70 元。模型生成的 SQL 可能有业务口径错误，请对照样例核验。
+
+请求会发送问题、表结构和业务规则。部分 SQL 错误会触发一次修复，附带前次 SQL 和错误提示，可能额外计费。结果表格在本地生成。离线演示始终使用固定样例。
+
 ### 运行测试
 
 在仓库根目录安装测试依赖，先用一个本地测试验证会话隔离。
@@ -114,6 +135,7 @@ DataPilot-Agent/
 │   └── verification/         # 风险评分与复查策略（规划中）
 ├── scripts/
 │   ├── init_demo_db.py       # 初始化演示数据库
+│   ├── chat.py               # 在线问答
 │   ├── demo.py               # 运行固定查询
 │   └── run_eval.py           # 批量评测入口（待实现）
 ├── data/                     # 本地 SQLite 演示库
@@ -129,9 +151,9 @@ DataPilot-Agent/
 
 **执行前检查请求和响应。** [中间件](src/datapilot_agent/core/middleware.py)核对请求编号、模型版本和生成状态。响应被截断、请求编号不匹配或 SQL 为空时，流程会在访问数据库前停止。
 
-**限制数据库访问。** [SQLite 资源](src/datapilot_agent/resource/sqlite_db.py)以 `mode=ro` 打开数据库，只接受与预设 SQL 完全一致的查询。即使只改动空格，也会被拒绝。
+**限制数据库访问。** [SQLite 资源](src/datapilot_agent/resource/sqlite_db.py)以 `mode=ro` 打开数据库，通过 SQLite 授权回调限制读表、列和函数，设置执行时限和 100 行上限。
 
-**检查结果再展示。** [SQL 分析智能体](src/datapilot_agent/agents/sql_analyst.py)要求结果只有一列，通过后由[渲染器](src/datapilot_agent/action/render_action.py)生成 Markdown 表格。列数检查只能验证结果形状，金额是否正确由[回归测试](tests/test_demo.py)核对。
+**检查结果再展示。** [SQL 分析智能体](src/datapilot_agent/agents/sql_analyst.py)支持多列和空结果，由渲染器生成 Markdown 表格。
 
 ## 会话与追踪
 
@@ -162,7 +184,7 @@ python -X utf8 -c "from pathlib import Path; print(Path('reports/demo-trace.json
 | ------------------ | ------ | ------------------------------------------------------ |
 | 离线演示           | 已完成 | 用固定退款案例跑通请求校验、只读查询和表格输出         |
 | 会话与追踪         | 已完成 | 隔离会话历史与缓存，记录每次尝试的状态和耗时           |
-| 模型接入与执行控制 | 计划中 | 接入真实 SQL 生成服务，支持通用 SQL 校验与数据访问控制 |
+| 模型接入与执行控制 | 已实现，待实测 | 两种协议的离线测试通过，真实服务需配置密钥验证 |
 | 业务澄清与复查     | 计划中 | 澄清含糊的统计口径，对高风险查询使用合成数据复查       |
 | 批量评测           | 计划中 | 比较不同模型、重试次数和复查策略对查询结果的影响       |
 

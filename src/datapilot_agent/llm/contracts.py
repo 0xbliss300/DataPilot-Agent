@@ -12,7 +12,7 @@ class GenerateSQLRequest:
     model_version: str
     dialect: str
     question: str
-    schema: str
+    schema: List[str]
     rules: List[str] = field(default_factory=list)
     attempt: int = 1
     feedback: Optional[Dict[str, Any]] = None
