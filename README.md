@@ -16,7 +16,7 @@ DataPilot-Agent/
 │   ├── default.yaml                  # 默认运行配置（模型模式、只读限制、策略 F/H/I）
 │   └── study.yaml                    # 评测配置（A~I 九组矩阵、阈值、预算与种子）
 ├── src/datapilot_agent/
-│   ├── core/                         # Multi-Agent 核心抽象（Context/Message/Agent/ConversableAgent/Team）
+│   ├── core/                         # Multi-Agent 核心抽象与中间件（Context/Message/Middleware/Agent/Team）
 │   ├── action/                       # 原子动作（Base/Clarify/SQL/Verify/Render）
 │   ├── resource/                     # 资源层（Base/SQLiteResource/Tool）
 │   ├── memory/                       # 会话记忆与候选结果缓存（按 conv_id 隔离）

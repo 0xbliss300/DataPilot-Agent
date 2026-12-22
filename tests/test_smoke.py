@@ -11,6 +11,7 @@ MODULES = [
     "datapilot_agent.core",
     "datapilot_agent.core.context",
     "datapilot_agent.core.message",
+    "datapilot_agent.core.middleware",
     "datapilot_agent.core.agent",
     "datapilot_agent.core.base_agent",
     "datapilot_agent.core.team",
