@@ -1,8 +1,12 @@
+from .base import QueryResult
+
+
 class RenderAction:
     def __init__(self, labels=None):
         self.labels = labels
 
-    def run(self, output):
+    def run(self, output: QueryResult) -> str:
+        """渲染缓存结果，保留原始金额单位和 NULL。"""
         def row(values):
             cells = ("NULL" if x is None else str(x).replace("|", "\\|").replace("\n", " ")
                      for x in values)

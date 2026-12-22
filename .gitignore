@@ -36,3 +36,4 @@ logs/
 
 AGENTS.md
 reports/demo-trace.jsonl
+reports/chat-trace.jsonl

@@ -1,10 +1,14 @@
 from typing import Protocol
-from ..action.base import ActionOutput
+from ..action.base import QueryResult
 
 
 class Resource(Protocol):
-    def execute(self, sql: str) -> ActionOutput: ...
+    def execute(self, sql: str) -> QueryResult: ...
 
 
 class QueryError(ValueError):
-    """A malformed query the model can correct."""
+    """允许模型修订的 SQL 错误。"""
+
+
+class QueryDenied(ValueError):
+    """权限或语句类型违规，直接终止。"""

@@ -17,7 +17,7 @@ class TracingMiddleware(AgentMiddleware):
         self.tracer = tracer
 
     def around(self, context, stage):
-        return self.tracer.span(context.request_id, stage)
+        return self.tracer.span(context.request_id, stage, source=context.source)
 
 
 class BudgetGuardMiddleware(AgentMiddleware):

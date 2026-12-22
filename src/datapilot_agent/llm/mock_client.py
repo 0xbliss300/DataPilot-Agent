@@ -28,6 +28,8 @@ WHERE o.day >= '2025-03-01' AND o.day < '2025-04-01'"""
 
 
 class MockLLMClient:
+    provider = model = "mock"
+
     def generate(self, request):
         if request != DEMO:
             raise ValueError("INVALID_INPUT")

@@ -40,7 +40,8 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(self.db.executions, 2)
         self.assertEqual([len(self.memory.history[k]) for k in ("a", "b")], [4, 2])
         self.assertNotIn("SELECT", json.dumps(self.tracer.spans))
-        self.assertEqual(len(self.tracer.spans), 3)
+        self.assertEqual(sum(s["stage"] == "attempt" for s in self.tracer.spans), 3)
+        self.assertEqual(sum(s["stage"] == "sql.cache" for s in self.tracer.spans), 1)
 
     def test_rejected_before_execution(self):
         client = Mock()
