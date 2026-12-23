@@ -35,5 +35,5 @@ logs/
 .DS_Store
 
 AGENTS.md
-reports/demo-trace.jsonl
-reports/chat-trace.jsonl
+
+reports/

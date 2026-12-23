@@ -18,5 +18,8 @@ dependencies = [
 where = ["src"]
 include = ["datapilot_agent*"]
 
+[tool.setuptools.package-data]
+datapilot_agent = ["web_static/*"]
+
 [project.optional-dependencies]
 test = ['jsonschema>=4']

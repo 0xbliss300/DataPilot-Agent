@@ -9,7 +9,7 @@ from .core.context import AgentContext
 from .core.middleware import TracingMiddleware
 from .llm.contracts import GenerateSQLRequest
 from .memory.session_memory import AgentMemory
-from .resource.sqlite_db import COLUMNS
+from .resource.schema import SchemaResource
 from .tracer.tracer import Tracer
 
 
@@ -35,24 +35,22 @@ class ChatSession:
         return (f"provider={self.client.provider} max_attempts={self.max_attempts} "
                 f"sql_timeout={self.resource.timeout_seconds}s max_rows={self.resource.max_rows}")
 
-    def ask(self, question):
+    def ask(self, question, *, observer=None, turn_cache=None, emit=None):
         """每题分配新的请求编号。失败抛出 ValueError 或 RuntimeError。"""
         request = GenerateSQLRequest(
             uuid4().hex, self.client.model, "sqlite", question,
-            [f"{name}({', '.join(sorted(columns))})" for name, columns in COLUMNS.items()],
-            ["orders.id 是订单主键，day 是下单日，paid_cents 是实付分，均已支付",
-             "refunds.order_id 关联订单，cents 是成功退款分，一笔订单可多次退款",
-             "净销售额为实付减全部成功退款，按下单日归属，未记录退款时间"],
+            SchemaResource.tables(), list(SchemaResource.rules),
         )
-        return self.submit(request)
+        return self.submit(request, observer=observer, turn_cache=turn_cache, emit=emit)
 
-    def submit(self, request, labels=None):
+    def submit(self, request, labels=None, *, observer=None, turn_cache=None, emit=None):
         """执行已装配请求。固定演示沿用契约样例中的 request_id。"""
         context = AgentContext(self.conv_id, request.request_id, self.client.model,
                                self.max_attempts, self.client.provider)
         agent = SQLAnalystAgent().bind(context, self.memory, self.client,
-                                       SQLAction(self.resource, self.memory), RenderAction(labels),
+                                       SQLAction(self.resource, self.memory, observer, turn_cache), RenderAction(labels),
                                        TracingMiddleware(self.tracer)).build()
+        agent.team.emit = emit
         try:
             return UserProxyAgent(agent).receive(request).content
         finally:

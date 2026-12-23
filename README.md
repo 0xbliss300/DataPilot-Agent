@@ -13,19 +13,18 @@
   <a href="#项目结构">项目结构</a> ·
   <a href="#本地部署">本地部署</a> ·
   <a href="#接入模型">接入模型</a> ·
+  <a href="#网页对话">网页对话</a> ·
   <a href="#会话与追踪">会话与追踪</a> ·
   <a href="#运行测试">运行测试</a>
 </p>
 
-DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询订单和退款，返回表格或两个月的经营对比。模型负责生成候选 SQL，程序负责权限检查、执行、重试和月度结果核对。
+DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询订单和退款，返回查询表格、两月经营对比或多月指标汇总。模型负责生成候选 SQL，程序负责权限检查、执行、重试和月度结果核对。
 
-想先验证环境，可以直接[运行离线演示](#本地部署)。要查询自己的问题，请[配置 SQL 模型](#接入模型)。
+想先验证环境，可以直接[运行离线演示](#本地部署)。配置好模型后，可以使用[命令行](#命令行问答)或[网页对话](#网页对话)。
 
 ## Agent 设计
 
 ### 整体架构与调用流程
-
-> 图中包含开发中的主模型调度、多月规划和两月核对。当前仓库可运行离线演示，也可通过 OpenAI 或 Anthropic 协议使用命令行问答。
 
 ![DataPilot-Agent 整体架构。主模型可直接委派查询或由 PlannerAgent 拆分任务，命令行直接进入 ChatSession。两条路径共用澄清、SQL 生成、只读执行和结果核对流程。](docs/agent-architecture.svg)
 
@@ -42,25 +41,25 @@ DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询�
 
 ![SQL 专家处理查询、执行校验和有限重试的流程](docs/query-flow.svg)
 
-| 阶段 | 组件 | 处理方式 |
-| --- | --- | --- |
-| 明确问题 | [ClarifierAgent](src/datapilot_agent/agents/clarifier.py) | 按规则识别越权请求、缺失的数据和需要补充的比较条件。会话记忆负责补全简短的月份追问。 |
-| 生成 SQL | [SQLAnalystAgent](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权表结构和业务口径交给模型。中间件检查请求编号、模型版本和生成状态，拦截空 SQL 和截断响应。 |
-| 执行查询 | [SQLAction](src/datapilot_agent/action/sql_action.py) | 先查缓存，再通过 [SQLiteResource](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询。数据库按表、列和函数授权，默认限时 2 秒，最多返回 100 行。 |
-| 返回结果 | [RenderAction](src/datapilot_agent/action/render_action.py) | 普通查询通过检查后输出 Markdown 表格，空结果正常返回。指定的两月对比另有验证步骤。 |
+| 阶段     | 组件                                                        | 处理方式                                                                                                                                                 |
+| -------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 明确问题 | [ClarifierAgent](src/datapilot_agent/agents/clarifier.py)    | 按规则识别越权请求、缺失的数据和需要补充的比较条件。会话记忆负责补全简短的月份追问。                                                                     |
+| 生成 SQL | [SQLAnalystAgent](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权表结构和业务口径交给模型。中间件检查请求编号、模型版本和生成状态，拦截空 SQL 和截断响应。                                                    |
+| 执行查询 | [SQLAction](src/datapilot_agent/action/sql_action.py)        | 先查缓存，再通过 [SQLiteResource](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询。数据库按表、列和函数授权，默认限时 2 秒，最多返回 100 行。 |
+| 返回结果 | [RenderAction](src/datapilot_agent/action/render_action.py)  | 普通查询通过检查后输出 Markdown 表格，空结果正常返回。指定的两月对比另有验证步骤。                                                                       |
 
 **修复预算**包含首次生成。离线演示只生成一次，命令行问答最多生成两次。遇到可修复的字段或语法错误时，模型会收到上次 SQL 和错误提示。相同 SQL 再次出现相同错误时停止重试。权限拒绝、超时和结果超限直接终止查询。
 
-### 两月对比如何核对（开发中）
+### 两月对比如何核对
 
 例如，先问“净销售额下降多少？”，再补充“2025年4月比3月，按百分比”。[月度查询](src/datapilot_agent/action/clarify_action.py) 先让模型生成 SQL，再执行固定口径的查询。[VerifierAgent](src/datapilot_agent/agents/verifier.py) 核对月份、列数和各项整数值。结果一致时采用模型结果，结果不一致或可修复错误耗尽预算时采用固定查询结果。程序根据核对后的数值计算变化。
 
 | 演示库指标 | 2025 年 3 月 | 2025 年 4 月 |
-| --- | ---: | ---: |
-| 订单数 | 2 | 1 |
-| 实付金额 | 150 元 | 70 元 |
-| 退款金额 | 15 元 | 0 元 |
-| 净销售额 | 135 元 | 70 元 |
+| ---------- | -----------: | -----------: |
+| 订单数     |            2 |            1 |
+| 实付金额   |       150 元 |        70 元 |
+| 退款金额   |        15 元 |         0 元 |
+| 净销售额   |       135 元 |        70 元 |
 
 **净销售额下降 65 元（48.15%）。** 订单少了 1 单，平均每单实付从 75 元降至 70 元，实付总额减少 80 元。退款减少 15 元，抵消了部分降幅。仅凭这三笔订单无法判断订单量下降的原因。
 
@@ -68,15 +67,21 @@ DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询�
 
 ### 可选的主模型调度
 
-`MainAgent` 可以直接回答、请求澄清，或通过 `MainClient` 选择工具。主模型需要支持工具调用，命令行问答可独立运行。
+[MainAgent](src/datapilot_agent/agents/main_agent.py) 可以直接回答、请求澄清，或通过 [MainClient](src/datapilot_agent/llm/main_client.py) 选择工具。主模型需要支持工具调用，命令行问答可独立运行。
 
-| 工具 | 输入 | 用途 |
-| --- | --- | --- |
-| `query_sales` | `question`，一条完整的自然语言问题 | 查询单项指标，或将复杂问题拆成多个子查询 |
-| `compare_months` | `target` 和 `baseline`，格式为 `YYYY-MM` | 对比两个完整自然月的全库订单数、实付、退款和净销售额 |
-| `plan_monthly` | `start`、`end`（含首尾月）和 `steps` | `PlannerAgent` 按计划逐项查询各月的净销售额、订单数、退款或实付，最多选择四项 |
+| 工具               | 输入                                           | 用途                                                                                                                |
+| ------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `query_sales`    | `question`，一条完整的自然语言问题           | 查询单项指标，或将复杂问题拆成多个子查询                                                                            |
+| `compare_months` | `target` 和 `baseline`，格式为 `YYYY-MM` | 对比两个完整自然月的全库订单数、实付、退款和净销售额                                                                |
+| `plan_monthly`   | `start`、`end`（含首尾月）和 `steps`     | [PlannerAgent](src/datapilot_agent/agents/planner.py) 按计划逐项查询各月的净销售额、订单数、退款或实付，最多选择四项 |
 
 普通查询每轮最多调用四次工具，重复子问题会提前停止，同轮相同 SQL 可复用结果。工具调用次数、生成 SQL 的次数和查库次数分别统计。比如一次月度对比可能只生成一条 SQL，却需要查库两次。
+
+### 多月分析与重新规划
+
+`PlannerAgent` 支持连续 1 至 24 个月的全库统计，每次计划最多选择四个不同指标。它会检查每个月是否恰好返回一行、数值是否为整数。如果同时查询了实付、退款和净销售额，还会逐月核对“实付 − 退款 = 净销售额”。
+
+遇到缺月、格式不符、查询超限或 SQL 修复失败时，主模型可以改用起止日期筛选，或将时间范围拆成两段。每个计划最多重新规划两次，累计最多委派八次子查询。权限拒绝会立即终止计划。重试后仍缺少月份时，程序停止汇总，不把缺失值当零。
 
 ## 项目结构
 
@@ -91,10 +96,13 @@ DataPilot-Agent/
 │   ├── memory/               # 会话历史与查询结果缓存
 │   ├── tracer/               # 请求耗时记录与 JSONL 导出
 │   ├── llm/                  # Mock、本地模型、OpenAI、Anthropic 和生成契约
+│   ├── web.py                # 本机 HTTP 服务与会话管理
+│   ├── web_static/           # 对话页面、样式与实时事件展示
 │   └── qa.py                 # ChatSession 与单题入口
 ├── scripts/
 │   ├── init_demo_db.py       # 初始化演示数据库
 │   ├── chat.py               # 单模型命令行
+│   ├── web_chat.py           # 启动网页对话
 │   └── demo.py               # 运行固定查询
 ├── data/                     # 本地 SQLite 演示库
 ├── reports/                  # 本地运行生成的追踪记录
@@ -118,7 +126,7 @@ python -m pip install -e .
 python -X utf8 scripts/demo.py
 ```
 
-脚本使用固定的 Mock 响应，不读取模型配置。首次运行会创建 `data/demo.db`，包含三笔订单和两条退款记录。后续运行复用已有数据库。使用默认样例数据时，终端输出如下。
+脚本使用固定的 Mock 响应，不读取模型配置。首次运行会创建 `data/demo.db`（2023 年 11 月至 2025 年 4 月，共 144 笔合成订单和 59 条退款）。已有旧演示库可先备份，再运行 `python -X utf8 scripts/init_demo_db.py` 追加缺失月份，已存在订单的月份保持原样。后续运行复用已有数据库。使用默认样例数据时，终端输出如下。
 
 ```text
 provider=mock max_attempts=1 sql_timeout=2s max_rows=100
@@ -171,7 +179,7 @@ WHERE o.day >= '2025-03-01' AND o.day < '2025-04-01'
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-### 本机 SQL 模型（开发中）
+### 本机 SQL 模型
 
 在 `.env` 中填写以下配置，模型名应与本机服务一致。客户端只连接回环地址。
 
@@ -190,10 +198,10 @@ python -X utf8 -m datapilot.serve
 
 ### 远程 SQL 模型
 
-| `LLM_PROVIDER` | 协议 | 在 `.env` 中填写 |
-| --- | --- | --- |
-| `openai` | Chat Completions | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` |
-| `anthropic` | Messages | `ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_API_KEY` |
+| `LLM_PROVIDER` | 协议             | 在 `.env` 中填写                                                 |
+| ---------------- | ---------------- | ------------------------------------------------------------------ |
+| `openai`       | Chat Completions | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY`          |
+| `anthropic`    | Messages         | `ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_API_KEY` |
 
 远程地址须使用 HTTPS。填写 API 根地址（通常含 `/v1`），客户端会追加 `/chat/completions` 或 `/messages`。请只使用可信服务，密钥保存在本机。模型会收到问题、表结构和业务规则，修复时还会收到上次 SQL 和错误提示。
 
@@ -244,6 +252,29 @@ print(session.ask("2025 年 3 月净销售额是多少，单位分？"))
 print(session.ask("那 4 月呢？"))
 ```
 
+## 网页对话
+
+先按[本机 SQL 模型](#本机-sql-模型)启动推理服务，并在 Agent 仓库的 `.env` 中设置 `LLM_PROVIDER=local`。网页的两种模式都使用本机 SQL 模型。本地查询无需外部密钥。
+
+如果还要使用双模型对话，请保留 `LLM_PROVIDER=local`，另外填写 `OPENAI_BASE_URL`、`OPENAI_MODEL` 和 `OPENAI_API_KEY`。主模型接口需要支持 Chat Completions 的 `tools` 和 `tool_calls`。
+
+在另一个终端进入 DataPilot-Agent 根目录，启动[本机服务](scripts/web_chat.py)。
+
+```powershell
+conda activate datapilot-agent
+python -X utf8 scripts/web_chat.py
+```
+
+打开 [DataPilot 对话页面](http://127.0.0.1:7860)，选择模式并提问。页面实时显示调用步骤，查询完成后可查看 SQL、结果和调用次数。
+
+| 模式 | 示例问题 | 可以核对的结果 |
+| --- | --- | --- |
+| 本地查询 | 2025 年 3 月净销售额是多少，单位分？再追问“那 4 月呢？” | 默认演示库分别为 13,500 分和 7,000 分 |
+| 双模型对话 | 2025 年 4 月相比 3 月净销售额为什么下降？结合订单数和退款分析。 | 两月净销售额相差 65 元，退款减少抵消了部分降幅 |
+| 双模型对话 | 2024 年上半年哪个月净销售额最高、哪个月最低？结合订单数和退款分析。 | 查看多月计划、各指标的执行顺序与汇总结果 |
+
+**会话与数据范围**　切换模式会开启独立对话，服务端在内存中最多保留 32 个会话。双模型模式会把问题、最近六轮问答和业务规则发给所选主模型，普通查询每次最多回传十行结果。请使用可信接口和演示数据，避免将本机端口暴露到公网。
+
 ## 会话与追踪
 
 [会话记忆](src/datapilot_agent/memory/session_memory.py) 按会话、请求、快照、权限版本和去除首尾空白的 SQL 缓存成功与失败结果。交互入口每轮结束后释放缓存，保留最多 40 条消息。连续两次输入同样的问题仍会发起两次独立查询。下表是[底层回放测试](tests/test_demo.py)，它刻意复用请求编号与同一份内存，验证缓存的作用范围。
@@ -273,7 +304,7 @@ python -X utf8 -c "from pathlib import Path; print(Path('reports/demo-trace.json
 
 ```bash
 python -m pip install -e ".[test]"
-python -X utf8 -m unittest tests.test_team tests.test_session tests.test_tracer tests.test_chat -v
+python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat -v
 python -X utf8 -m unittest tests.test_demo.DemoTest.test_two_sessions -v
 ```
 

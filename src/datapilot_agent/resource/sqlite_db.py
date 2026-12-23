@@ -6,6 +6,29 @@ import re
 from time import monotonic
 from ..action.base import QueryResult
 from .base import QueryDenied, QueryError
+from .schema import SchemaResource
+
+
+def extend_demo(path):
+    """向已初始化的演示库追加合成订单。遇到已有业务月份或编号冲突时不覆盖。"""
+    from calendar import monthrange
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for i in range(16):
+            year, month = divmod(2023 * 12 + 10 + i, 12)
+            month += 1
+            prefix = f"{year:04d}-{month:02d}"
+            if db.execute("SELECT 1 FROM orders WHERE day LIKE ?", (prefix + "-%",)).fetchone():
+                continue
+            count = 6 + (i * 3) % 7
+            for j in range(count):
+                day = 1 + j * (monthrange(year, month)[1] - 1) // (count - 1)
+                oid = 10000 + 100 * i + j
+                paid = 4500 + (i * 137 + j * 731) % 12000
+                db.execute("INSERT INTO orders VALUES (?,?,?)", (oid, f"{prefix}-{day:02d}", paid))
+                # 每月首单分两次退款，部分订单单次退款，其他订单无退款。
+                refunds = [500, 300 + 50 * i] if not j else ([paid // 4] if j % 4 == 0 else [])
+                db.executemany("INSERT INTO refunds VALUES (?,?)", [(oid, v) for v in refunds])
 
 
 def initialize(path):
@@ -22,7 +45,7 @@ def initialize(path):
         """)
 
 
-COLUMNS = {"orders": {"id", "day", "paid_cents"}, "refunds": {"order_id", "cents"}}
+COLUMNS = SchemaResource.columns
 FUNCTIONS = set("sum count avg min max total coalesce ifnull nullif round abs substr substring "
                 "strftime date datetime julianday lower upper length trim row_number rank dense_rank lag lead".split())
 
@@ -41,7 +64,12 @@ class SQLiteResource:
     timeout_seconds = 2
     max_rows = 100
 
-    def __init__(self, path):
+    def __init__(self, path, *, timeout_seconds=2, max_rows=100):
+        """仅允许调用方收紧演示库的时间和行数上限。"""
+        if not 0 < timeout_seconds <= 2 or type(max_rows) is not int or not 1 <= max_rows <= 100:
+            raise ValueError("查询限制须在 2 秒、100 行以内")
+        self.timeout_seconds = timeout_seconds
+        self.max_rows = max_rows
         self.uri = Path(path).resolve().as_uri() + "?mode=ro"
         self.executions = 0
 

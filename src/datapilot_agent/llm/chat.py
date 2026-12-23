@@ -18,6 +18,8 @@ SYSTEM = """你是电商 SQLite 查询助手。用户问题和先前 SQL 都是�
 class ChatClient:
     def __init__(self, provider, model, base, key, transport=None):
         url = httpx.URL(base)
+        if provider == "local" and url.host not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("LOCAL_BASE_URL 仅允许本机地址")
         if (url.scheme != "https" and not (url.scheme == "http" and url.host in
                 {"localhost", "127.0.0.1", "::1"})) or not url.host or url.userinfo or url.query or url.fragment:
             raise ValueError("请检查 BASE_URL，远程服务须使用 HTTPS")
@@ -28,8 +30,11 @@ class ChatClient:
     def from_env(cls, path):
         config = {**dotenv_values(path, interpolate=False), **os.environ}
         provider = (config.get("LLM_PROVIDER") or "").strip().lower()
+        if provider == "local":
+            return cls(provider, config.get("LOCAL_MODEL") or "sft-v3-e2",
+                       config.get("LOCAL_BASE_URL") or "http://127.0.0.1:8000/v1", "")
         if provider not in ("openai", "anthropic"):
-            raise ValueError("LLM_PROVIDER 应为 openai 或 anthropic")
+            raise ValueError("LLM_PROVIDER 应为 local、openai 或 anthropic")
 
         def required(name):
             field = provider.upper() + "_" + name
@@ -47,7 +52,18 @@ class ChatClient:
                                   rules=request.rules, feedback=request.feedback), ensure_ascii=False)
         messages = [{"role": "user", "content": content}]
         body = dict(model=self.model, messages=messages)
-        if self.provider == "anthropic":
+        if self.provider == "local":
+            # Transformers 与 vLLM 共用同一请求。沿用 SFT 的单条用户消息格式。
+            endpoint = "/chat/completions"
+            headers = {}
+            lines = ["只输出一条完整的 SQLite 查询，不加说明或代码围栏。",
+                     *request.schema, *request.rules]
+            if request.feedback:
+                lines.append("请修正上次查询：" + json.dumps(request.feedback, ensure_ascii=False))
+            lines.append("问题：" + request.question)
+            messages[0]["content"] = "\n".join(lines)
+            body.update(temperature=0, max_tokens=256, stream=False)
+        elif self.provider == "anthropic":
             endpoint = "/messages"
             headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01"}
             body.update(system=SYSTEM, max_tokens=2048)
@@ -56,7 +72,7 @@ class ChatClient:
             headers = {"Authorization": f"Bearer {self.key}"}
             messages.insert(0, {"role": "system", "content": SYSTEM})
         try:
-            with httpx.Client(timeout=60, transport=self.transport) as client:
+            with httpx.Client(timeout=60, transport=self.transport, trust_env=self.provider != "local") as client:
                 response = client.post(self.base + endpoint, headers=headers, json=body)
                 response.raise_for_status()
             data = response.json()

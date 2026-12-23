@@ -4,12 +4,14 @@ from dataclasses import replace
 
 from .message import AgentMessage, AgentReviewInfo
 from .state import RunState
+from ..agents.clarifier import ClarifierAgent
 
 
 class AgentTeam:
     def __init__(self, analyst):
         self.agent = analyst
         self.context = analyst.context
+        self.emit = None
 
     @contextmanager
     def span(self, stage):
@@ -38,13 +40,43 @@ class AgentTeam:
                 history.append(AgentMessage("user", request.question))
                 del history[:-39]
                 with self.span("resolve") as resolution:
+                    code, action = ClarifierAgent().resolve(memory, request.question)
+                    if self.emit:
+                        self.emit("ClarifierAgent", {"DENIED": "权限拒绝", "UNSUPPORTED": "缺少数据",
+                                  "CLARIFY": "等待补充条件", "MONTHLY": "确认两个月份和统计口径"}.get(code, "检查查询范围"))
+                    if code == "DENIED":
+                        self.state.stop_reason = code
+                        raise ValueError(action)
+                    if code in ("UNSUPPORTED", "CLARIFY"):
+                        self.state.stop_reason = code
+                        resolution["status"] = root["status"] = (
+                            "unsupported" if code == "UNSUPPORTED" else "need_clarification")
+                        reply = AgentMessage("analyst", action)
+                        history.append(reply)
+                        return reply
                     question = memory.resolve(ctx.conv_id, request.question)
                     if question is None:
                         resolution["status"] = root["status"] = "need_clarification"
                         self.state.stop_reason = "MISSING_TOPIC"
                         reply = AgentMessage("analyst", "请补充年份和统计指标，例如 2025年4月净销售额。")
                 if question is not None:
-                    reply = self._generate(replace(request, question=question))
+                    if code == "MONTHLY":
+                        with self.span("monthly"):
+                            candidate = None
+                            try:
+                                candidate = self._generate(replace(request, question=action.prompt()), raw=True)
+                            except (ValueError, RuntimeError):
+                                # 授权、资源限制及协议校验失败均不得绕过。
+                                if self.state.stop_reason not in ("REPEATED_ERROR", "BUDGET_EXHAUSTED"):
+                                    raise
+                            if self.emit:
+                                self.emit("VerifierAgent", "核对月份、列数及每项金额与订单数")
+                            reply = AgentMessage("analyst", action.run(self.agent, self.state, self.span, candidate))
+                            if self.emit:
+                                self.emit("VerifierAgent", "核对通过，采用模型结果" if self.state.monthly_source == "model"
+                                          else "候选不可用或与核对结果不符，采用固定查询兜底")
+                    else:
+                        reply = self._generate(replace(request, question=question))
                     memory.confirm(ctx.conv_id, question)
                     self.state.stop_reason = "SUCCESS"
                 history.append(reply)
@@ -59,7 +91,7 @@ class AgentTeam:
                             cache_hits=self.state.cache_hits, stop_reason=self.state.stop_reason)
                 self.state.seen_failures.clear()
 
-    def _generate(self, request):
+    def _generate(self, request, *, raw=False):
         agent, state = self.agent, self.state
         while True:
             state.attempt = request.attempt
@@ -67,6 +99,8 @@ class AgentTeam:
                 for guard in agent.middleware:
                     guard.before(self.context, request)
                 with self.span("llm.generate"):
+                    if self.emit:
+                        self.emit("SQLAnalystAgent", f"{self.context.model_version} · 第 {request.attempt} 次生成 SQL")
                     state.llm_calls += 1
                     response = agent.thinking(request)
                     for guard in agent.middleware:
@@ -78,6 +112,8 @@ class AgentTeam:
                         if not review.approved:
                             check.update(status="failed", error_code=review.code)
                     if review.approved:
+                        if raw:
+                            return output.data
                         with self.span("render"):
                             return AgentMessage("analyst", agent.renderer.run(output.data), review)
                     hint = "请检查查询"

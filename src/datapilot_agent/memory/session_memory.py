@@ -22,6 +22,7 @@ class AgentMemory:
     def __init__(self):
         self.history = defaultdict(list)
         self.topics = {}
+        self.pending_comparison = False
         self.results = {}
 
     def resolve(self, conv_id, question):

@@ -9,4 +9,5 @@ class RunState:
     sql_executions: int = 0
     cache_hits: int = 0
     stop_reason: str = ""
+    monthly_source: str = ""
     seen_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)

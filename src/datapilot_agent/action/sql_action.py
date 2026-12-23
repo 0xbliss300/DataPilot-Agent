@@ -5,7 +5,9 @@ from ..resource.base import QueryDenied, QueryError, Resource
 
 
 class SQLAction:
-    def __init__(self, resource: Resource, memory):
+    def __init__(self, resource: Resource, memory, observer=None, turn_cache=None):
+        self.turn_cache = turn_cache
+        self.observer = observer
         self.resource = resource
         self.memory = memory
 
@@ -13,7 +15,12 @@ class SQLAction:
         """同步请求内去重。缓存失败结果以防重复生成同一错误时再次查库。"""
         sql = sql.strip()
         key = (context.conv_id, context.request_id, context.snapshot_id, context.permission_version, sql)
-        hit = key in self.memory.results
+        cache = self.memory.results
+        # 同一外层请求的多次工具调用共享缓存，跨轮由调用方新建。
+        if self.turn_cache is not None:
+            cache = self.turn_cache
+            key = (context.conv_id, context.snapshot_id, context.permission_version, sql)
+        hit = key in cache
         with (span("sql.cache" if hit else "sql.execute") if span else nullcontext({})) as event:
             event["cache_hit"] = hit
             if hit:
@@ -22,8 +29,11 @@ class SQLAction:
             else:
                 if state:
                     state.sql_executions += 1
-                self.memory.results[key] = self._execute(sql)
-            result = self.memory.results[key]
+                cache[key] = self._execute(sql)
+            result = cache[key]
+            # 仅向当前请求的页面返回已有结果，不写入追踪日志，也不再次执行。
+            if self.observer:
+                self.observer(sql, result, hit)
             event.update(status=result.status, error_code=result.error_code)
             return result
 
