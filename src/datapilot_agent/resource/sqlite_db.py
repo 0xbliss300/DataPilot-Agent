@@ -73,20 +73,24 @@ class SQLiteResource:
         self.uri = Path(path).resolve().as_uri() + "?mode=ro"
         self.executions = 0
 
-    def _connect(self):
-        return sqlite3.connect(self.uri, uri=True, timeout=self.timeout_seconds)
+    def _connect(self, timeout=None):
+        limit = self.timeout_seconds if timeout is None else timeout
+        return sqlite3.connect(self.uri, uri=True, timeout=limit)
 
-    def execute(self, sql):
+    def execute(self, sql, *, timeout_seconds=None):
         """执行一条只读查询，耗时单位为毫秒。权限拒绝和超限不重试。"""
+        limit = self.timeout_seconds if timeout_seconds is None else min(self.timeout_seconds, timeout_seconds)
+        if limit <= 0:
+            raise TimeoutError("请求总时间预算已耗尽")
         started = monotonic()
         if len(sql) > 12000 or not re.match(r"\s*(select|with)\b", sql, re.I):
             raise QueryDenied("仅支持单条只读查询")
-        with closing(self._connect()) as db:
+        with closing(self._connect(limit)) as db:
             db.execute("PRAGMA query_only=ON")
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
             db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 50)
             db.set_authorizer(authorize)
-            deadline = started + self.timeout_seconds
+            deadline = started + limit
             db.set_progress_handler(lambda: monotonic() >= deadline, 1000)
             try:
                 result = db.execute(sql)

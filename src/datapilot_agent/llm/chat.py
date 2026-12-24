@@ -25,6 +25,8 @@ class ChatClient:
             raise ValueError("请检查 BASE_URL，远程服务须使用 HTTPS")
         self.provider, self.model = provider, model
         self.base, self.key, self.transport = base.rstrip("/"), key, transport
+        self.prompt_version = f"sql-{provider}-v1"
+        self.last_usage: tuple[int | None, int | None] = (None, None)
 
     @classmethod
     def from_env(cls, path):
@@ -47,7 +49,8 @@ class ChatClient:
 
         return cls(provider, required("MODEL"), required("BASE_URL"), required("API_KEY"))
 
-    def generate(self, request):
+    def generate(self, request, *, timeout=60):
+        self.last_usage = (None, None)
         content = json.dumps(dict(question=request.question, schema=request.schema,
                                   rules=request.rules, feedback=request.feedback), ensure_ascii=False)
         messages = [{"role": "user", "content": content}]
@@ -72,10 +75,21 @@ class ChatClient:
             headers = {"Authorization": f"Bearer {self.key}"}
             messages.insert(0, {"role": "system", "content": SYSTEM})
         try:
-            with httpx.Client(timeout=60, transport=self.transport, trust_env=self.provider != "local") as client:
+            with httpx.Client(timeout=timeout, transport=self.transport, trust_env=self.provider != "local") as client:
                 response = client.post(self.base + endpoint, headers=headers, json=body)
                 response.raise_for_status()
             data = response.json()
+            usage = data.get("usage") if isinstance(data, dict) else None
+            if isinstance(usage, dict):
+                if self.provider == "anthropic":
+                    in_tok, out_tok = usage.get("input_tokens"), usage.get("output_tokens")
+                else:
+                    in_tok = usage.get("prompt_tokens", usage.get("input_tokens"))
+                    out_tok = usage.get("completion_tokens", usage.get("output_tokens"))
+                self.last_usage = (
+                    in_tok if type(in_tok) is int else None,
+                    out_tok if type(out_tok) is int else None,
+                )
             if self.provider == "anthropic":
                 done = data["stop_reason"] == "end_turn"
                 sql = "".join(b["text"] for b in data["content"] if b["type"] == "text")

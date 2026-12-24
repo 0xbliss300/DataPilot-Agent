@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 import re
 import sqlite3
+from time import monotonic
 
 from ..resource.schema import SchemaResource
 from ..resource.sqlite_db import SQLiteResource
@@ -22,12 +23,13 @@ def applicable_month(request, result):
 
 class Snapshot(SQLiteResource):
     """复用生产查询限制，连接仅在一次候选执行期间存在。"""
-    def __init__(self, orders, refunds):
+    def __init__(self, orders, refunds, *, timeout_seconds=2):
         self.orders = orders
         self.refunds = refunds
+        self.timeout_seconds = timeout_seconds
         self.executions = 0
 
-    def _connect(self):
+    def _connect(self, timeout=None):
         db = sqlite3.connect(":memory:")
         try:
             db.executescript("""
@@ -42,7 +44,7 @@ class Snapshot(SQLiteResource):
             raise
 
 
-def check(sql, start, state):
+def check(sql, start, state, *, context=None, clock=None):
     """执行两个快照，返回反例代码。合成金额均为分，不使用业务结果作答案。"""
     end = (start + timedelta(days=32)).replace(day=1)
     orders = [(1, start.isoformat(), 10000)]
@@ -53,9 +55,11 @@ def check(sql, start, state):
     snapshots = (Snapshot(orders, [(1, 1500)]),
                  Snapshot(orders + extra, [(1, 1000), (1, 500)]))
     values = []
+    now_fn = clock or monotonic
     for db in snapshots:
+        timeout = context.stage_timeout(context.sql_timeout, now=now_fn()) if context is not None else None
         state.probe_calls += 1
-        rows = db.execute(sql).rows
+        rows = (db.execute(sql) if timeout is None else db.execute(sql, timeout_seconds=timeout)).rows
         if len(rows) != 1 or (rows[0][0] is not None and type(rows[0][0]) is not int):
             return "not_applicable"
         values.append(rows[0][0])

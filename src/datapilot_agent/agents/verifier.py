@@ -4,10 +4,12 @@ from ..action.verify_action import VerifyAction
 
 
 class VerifierAgent:
-    def review(self, request, sql, result, state, policy, item_id, span):
+    def review(self, request, sql, result, state, policy, item_id, span, *, context=None, clock=None):
         """每题仅核查一个候选，修订后不追加复查预算。"""
-        with span("verify") as event:
-            output = VerifyAction().run(request, sql, result, state, policy, item_id)
+        with span("verify", agent="VerifierAgent") as event:
+            output = VerifyAction().run(
+                request, sql, result, state, policy, item_id, context=context, clock=clock
+            )
             decision = output.data
             event.update(status=output.status, strategy=policy.strategy, verdict=decision.verdict,
                          risk=decision.risk.value, tags=decision.risk.tags, probe_calls=state.probe_calls,

@@ -22,10 +22,13 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
 class Conversations:
     """单卡串行请求，最多保留 32 个会话的追问上下文。"""
 
-    def __init__(self, client, db, main_factory=None):
+    def __init__(self, client, db, main_factory=None, *, trace_path=None, request_timeout=None, clock=None):
         if client.provider != "local":
             raise ValueError("网页仅使用本地 SQL 模型，请设置 LLM_PROVIDER=local")
         self.client, self.db, self.main_factory = client, db, main_factory
+        self.trace_path = trace_path
+        self.request_timeout = request_timeout
+        self.clock = clock
         self.sessions = OrderedDict()
         self.lock = Lock()
 
@@ -46,8 +49,16 @@ class Conversations:
                 if dual and not main:
                     return {"error": "请先配置支持工具调用的 OPENAI_* 接口。"}
                 sid = uuid4().hex
-                session = ChatSession(self.client, SQLiteResource(self.db))
-                self.sessions[sid] = (session, MainAgent(main, session) if main else None)
+                session = ChatSession(
+                    self.client,
+                    SQLiteResource(self.db),
+                    request_timeout=self.request_timeout,
+                    clock=self.clock,
+                )
+                self.sessions[sid] = (
+                    session,
+                    MainAgent(main, session, request_timeout=self.request_timeout, clock=self.clock) if main else None,
+                )
                 if len(self.sessions) > 32:
                     self.sessions.popitem(last=False)
             self.sessions.move_to_end(sid)
@@ -63,17 +74,21 @@ class Conversations:
                 if notify:
                     notify({"event": event})
 
-            if agent:
-                result = UserProxyAgent(agent).receive((question, emit))
-            else:
-                result = SalesTool(session, emit).receive(question)
-                result["main_calls"] = 0
-            return dict(result, session=sid, events=events, elapsed=round(perf_counter() - start, 2))
+            try:
+                if agent:
+                    result = UserProxyAgent(agent).receive((question, emit))
+                else:
+                    result = SalesTool(session, emit).receive(question)
+                    result["main_calls"] = 0
+                return dict(result, session=sid, events=events, elapsed=round(perf_counter() - start, 2))
+            finally:
+                if self.trace_path is not None:
+                    session.tracer.release(self.trace_path)
 
 
-def make_server(client, db, port=7860, main_factory=None):
+def make_server(client, db, port=7860, main_factory=None, *, trace_path=None):
     """绑定回环接口，限制 Host 和来源，拒绝跨站调用。"""
-    chats = Conversations(client, db, main_factory)
+    chats = Conversations(client, db, main_factory, trace_path=trace_path)
 
     class Handler(BaseHTTPRequestHandler):
         def send(self, value, status=200, mime="application/json"):

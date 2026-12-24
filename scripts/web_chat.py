@@ -9,6 +9,11 @@ if __name__ == "__main__":
     client = ChatClient.from_env(DB.parents[1] / ".env")
     if not DB.exists():
         initialize(DB)
-    with make_server(client, DB, main_factory=lambda: MainClient(DB.parents[1] / ".env")) as server:
+    with make_server(
+        client,
+        DB,
+        main_factory=lambda: MainClient(DB.parents[1] / ".env"),
+        trace_path=DB.parents[1] / "reports/web-trace.jsonl",
+    ) as server:
         print("DataPilot · http://127.0.0.1:7860", flush=True)
         server.serve_forever()

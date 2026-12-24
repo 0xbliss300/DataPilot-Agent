@@ -60,7 +60,9 @@ class LocalTest(SessionCase):
         with self.assertRaises(ValueError):
             s.ask("按月统计2025年3月和4月的净销售额")
         self.assertEqual(s.last_state.stop_reason, "DENIED")
-        self.assertEqual(s.last_state.sql_executions, 1)
+        # 权限预检在调用资源前即拒绝，且不会进入两月兜底查询。
+        self.assertEqual(s.last_state.sql_executions, 0)
+        self.assertEqual(self.db.executions, 0)
 
     def test_early_return(self):
         s = self.session()

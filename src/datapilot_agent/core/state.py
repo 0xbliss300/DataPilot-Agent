@@ -1,3 +1,4 @@
+"""单次请求可变运行状态。严禁跨题复用。"""
 from dataclasses import dataclass, field
 from ..action.verify_action import ReviewDecision
 
@@ -5,12 +6,20 @@ from ..action.verify_action import ReviewDecision
 @dataclass
 class RunState:
     """每次请求独享，计数包含失败的调用，不包含缓存命中。"""
+    stage: str = "RECEIVED"
     attempt: int = 0
+    candidate_id: str = ""
     llm_calls: int = 0
     sql_executions: int = 0
     probe_calls: int = 0
     decision: ReviewDecision | None = None
+    feedback: dict | None = None
+    risk_tags: tuple[str, ...] = ()
     cache_hits: int = 0
     stop_reason: str = ""
     monthly_source: str = ""
     seen_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)
+
+    @property
+    def probe_executions(self) -> int:
+        return self.probe_calls

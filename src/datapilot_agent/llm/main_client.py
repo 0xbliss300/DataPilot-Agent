@@ -50,18 +50,31 @@ class MainClient:
         if not self.model or not base or not key or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
             raise ValueError("请在 .env 配置 OPENAI_BASE_URL、OPENAI_MODEL 和 OPENAI_API_KEY")
         self.api = ChatClient("openai", self.model, base, key, transport)
+        self.provider = "openai"
+        self.prompt_version = "main-v1"
+        self.last_usage: tuple[int | None, int | None] = (None, None)
 
-    def complete(self, messages, *, tools=True):
+    def complete(self, messages, *, tools=True, timeout=60):
         """返回助手消息和经白名单校验的调用列表。服务端错误正文不进入网页。"""
+        self.last_usage = (None, None)
         body = dict(model=self.model, messages=messages)
         if tools:
             body.update(tools=[PLAN, COMPARE, TOOL], tool_choice="auto")
         try:
-            with httpx.Client(timeout=60, transport=self.api.transport, trust_env=False) as http:
+            with httpx.Client(timeout=timeout, transport=self.api.transport, trust_env=False) as http:
                 res = http.post(self.api.base + "/chat/completions", json=body,
                                 headers={"Authorization": "Bearer " + self.api.key})
                 res.raise_for_status()
-            choice = res.json()["choices"][0]
+            payload = res.json()
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            if isinstance(usage, dict):
+                in_tok = usage.get("prompt_tokens", usage.get("input_tokens"))
+                out_tok = usage.get("completion_tokens", usage.get("output_tokens"))
+                self.last_usage = (
+                    in_tok if type(in_tok) is int else None,
+                    out_tok if type(out_tok) is int else None,
+                )
+            choice = payload["choices"][0]
             raw = choice["message"]
             text = raw.get("content") or ""
             calls = raw.get("tool_calls") or []

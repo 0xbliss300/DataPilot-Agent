@@ -26,7 +26,7 @@ class ClarifyAction:
                 "退款先按订单汇总为 r 再左连接。依次输出 substr(o.day,1,7)、"
                 f"SUM(o.paid_cents-COALESCE(t.r,0)){extra}。")
 
-    def run(self, agent, state, span, candidate):
+    def run(self, agent, state, span, candidate, *, clock=None):
         """一次查询两个自然月，按订单合并退款，缺失月份不补零。"""
         if self.target == self.baseline:
             raise ValueError("请指定两个不同的月份")
@@ -39,7 +39,7 @@ class ClarifyAction:
             FROM orders o LEFT JOIN r ON r.order_id=o.id
             WHERE substr(o.day,1,7) IN ('{self.target}','{self.baseline}')
             GROUP BY 1 ORDER BY 1"""
-        result = agent.action.run(agent.context, sql, state=state, span=span)
+        result = agent.action.run(agent.context, sql, state=state, span=span, clock=clock)
         if result.status != "success":
             state.stop_reason = result.error_code
             raise ValueError(result.message)
