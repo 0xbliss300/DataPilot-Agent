@@ -5,6 +5,8 @@ from dataclasses import replace
 from .message import AgentMessage, AgentReviewInfo
 from .state import RunState
 from ..agents.clarifier import ClarifierAgent
+from ..agents.verifier import VerifierAgent
+from ..verification.policy import Policy
 
 
 class AgentTeam:
@@ -12,6 +14,8 @@ class AgentTeam:
         self.agent = analyst
         self.context = analyst.context
         self.emit = None
+        self.policy = Policy()
+        self.item_id = None
 
     @contextmanager
     def span(self, stage):
@@ -87,7 +91,7 @@ class AgentTeam:
                 root["error_code"] = self.state.stop_reason
                 raise
             finally:
-                root.update(llm_calls=self.state.llm_calls, sql_calls=self.state.sql_executions,
+                root.update(probe_calls=self.state.probe_calls, llm_calls=self.state.llm_calls, sql_calls=self.state.sql_executions,
                             cache_hits=self.state.cache_hits, stop_reason=self.state.stop_reason)
                 self.state.seen_failures.clear()
 
@@ -111,12 +115,26 @@ class AgentTeam:
                         review = agent.review(output.data)
                         if not review.approved:
                             check.update(status="failed", error_code=review.code)
-                    if review.approved:
-                        if raw:
-                            return output.data
-                        with self.span("render"):
-                            return AgentMessage("analyst", agent.renderer.run(output.data), review)
                     hint = "请检查查询"
+                    if review.approved and raw:
+                        return output.data
+                    if review.approved and self.policy.strategy != "F":
+                        # 复用已判错候选的结论，避免缓存命中后把同一错误当作修复成功。
+                        fresh = state.decision is None
+                        if fresh:
+                            state.decision = VerifierAgent().review(
+                                request, response.sql, output.data, state, self.policy, self.item_id, self.span)
+                        decision = state.decision
+                        repeated = (response.sql.strip(), decision.code) in state.seen_failures
+                        if decision.verdict == "revise" and (fresh or repeated):
+                            review = AgentReviewInfo(False, decision.code)
+                            hint = decision.hint
+                    if review.approved:
+                        with self.span("render"):
+                            content = agent.renderer.run(output.data)
+                            if state.decision and state.decision.verdict == "error":
+                                content += "\n\n探针运行失败，未完成复查。"
+                            return AgentMessage("analyst", content, review)
                 elif output.retryable:
                     review = AgentReviewInfo(False, output.error_code)
                     hint = output.message

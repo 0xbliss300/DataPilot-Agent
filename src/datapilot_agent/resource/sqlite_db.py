@@ -73,12 +73,15 @@ class SQLiteResource:
         self.uri = Path(path).resolve().as_uri() + "?mode=ro"
         self.executions = 0
 
+    def _connect(self):
+        return sqlite3.connect(self.uri, uri=True, timeout=self.timeout_seconds)
+
     def execute(self, sql):
         """执行一条只读查询，耗时单位为毫秒。权限拒绝和超限不重试。"""
         started = monotonic()
         if len(sql) > 12000 or not re.match(r"\s*(select|with)\b", sql, re.I):
             raise QueryDenied("仅支持单条只读查询")
-        with closing(sqlite3.connect(self.uri, uri=True, timeout=self.timeout_seconds)) as db:
+        with closing(self._connect()) as db:
             db.execute("PRAGMA query_only=ON")
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
             db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 50)

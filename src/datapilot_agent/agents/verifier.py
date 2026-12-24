@@ -1,8 +1,19 @@
-"""月度结果核对。只验证当前快照，不推断其他数据分布下的正确性。"""
+"""单月合成探针复查与双月当前快照核对。"""
 from dataclasses import replace
+from ..action.verify_action import VerifyAction
 
 
 class VerifierAgent:
+    def review(self, request, sql, result, state, policy, item_id, span):
+        """每题仅核查一个候选，修订后不追加复查预算。"""
+        with span("verify") as event:
+            output = VerifyAction().run(request, sql, result, state, policy, item_id)
+            decision = output.data
+            event.update(status=output.status, strategy=policy.strategy, verdict=decision.verdict,
+                         risk=decision.risk.value, tags=decision.risk.tags, probe_calls=state.probe_calls,
+                         error_code=output.error_code or decision.code)
+            return decision
+
     @staticmethod
     def select_monthly(candidate, reference):
         """逐行比较月份与整数指标，允许顺序和别名不同，保留重复行。"""

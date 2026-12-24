@@ -252,6 +252,21 @@ print(session.ask("2025 年 3 月净销售额是多少，单位分？"))
 print(session.ask("那 4 月呢？"))
 ```
 
+## 单月净销售额复查
+
+配置好模型后，可在命令行启用风险复查。离线回归使用固定 SQL，无需密钥。
+
+```bash
+python -X utf8 scripts/chat.py --strategy I "2025年3月的净销售额，单位分"
+python -X utf8 -m unittest tests.test_verification -v
+```
+
+默认 F 只修复执行错误。在线 H 对适用请求以 30% 概率抽检，I 在风险分达到 0.5 时复查。规则关注退款明细关联、外连接右表过滤、金额去重和月末边界，只用于排序和触发。双月问题沿用原有核对流程。
+
+[探针](src/datapilot_agent/verification/probe.py) 仅支持演示库已知规则下的单月净销售额（整数分、单行单列）。两次内存查询检查拆分退款、同额无退款订单和下月首日。发现反例后在原生成预算内修订，修订后不再追加探针。未找到反例不能保证答案正确。探针运行失败时保留业务结果并提示。追踪中的 `probe_calls` 与业务 `sql_calls` 分开统计。
+
+离线对照先冻结同一批首轮成功、非空且适用的题目。将题号到风险分的映射传入 `Policy.batch("H", scores)` 或 `Policy.batch("I", scores)`，每组共享一个策略实例，传给 `ChatSession(..., max_attempts=3, policy=policy)`，逐题调用 `session.ask(question, item_id=题号)`。默认 H 用种子 42 无放回抽取，I 按风险降序、题号升序选择。两组名额均为题数乘 0.3 后向下取整。零名额时无法比较。实际完成数与调用量需另行核对。
+
 ## 网页对话
 
 先按[本机 SQL 模型](#本机-sql-模型)启动推理服务，并在 Agent 仓库的 `.env` 中设置 `LLM_PROVIDER=local`。网页的两种模式都使用本机 SQL 模型。本地查询无需外部密钥。

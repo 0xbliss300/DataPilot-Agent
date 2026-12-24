@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from ..action.verify_action import ReviewDecision
 
 
 @dataclass
@@ -7,6 +8,8 @@ class RunState:
     attempt: int = 0
     llm_calls: int = 0
     sql_executions: int = 0
+    probe_calls: int = 0
+    decision: ReviewDecision | None = None
     cache_hits: int = 0
     stop_reason: str = ""
     monthly_source: str = ""

@@ -11,15 +11,17 @@ from .llm.contracts import GenerateSQLRequest
 from .memory.session_memory import AgentMemory
 from .resource.schema import SchemaResource
 from .tracer.tracer import Tracer
+from .verification.policy import Policy
 
 
 class ChatSession:
     """一个交互窗口持有一个实例。不同用户不可共用实例。"""
 
-    def __init__(self, client, resource, *, max_attempts=2):
+    def __init__(self, client, resource, *, max_attempts=2, policy=None):
         if not 1 <= max_attempts <= 3:
             raise ValueError("生成预算必须在 1 到 3 之间")
         self.client, self.resource = client, resource
+        self.policy = policy or Policy()
         self.max_attempts = max_attempts
         self.tracer = Tracer(client.provider)
         self.reset()
@@ -35,15 +37,15 @@ class ChatSession:
         return (f"provider={self.client.provider} max_attempts={self.max_attempts} "
                 f"sql_timeout={self.resource.timeout_seconds}s max_rows={self.resource.max_rows}")
 
-    def ask(self, question, *, observer=None, turn_cache=None, emit=None):
+    def ask(self, question, *, observer=None, turn_cache=None, emit=None, item_id=None):
         """每题分配新的请求编号。失败抛出 ValueError 或 RuntimeError。"""
         request = GenerateSQLRequest(
             uuid4().hex, self.client.model, "sqlite", question,
             SchemaResource.tables(), list(SchemaResource.rules),
         )
-        return self.submit(request, observer=observer, turn_cache=turn_cache, emit=emit)
+        return self.submit(request, observer=observer, turn_cache=turn_cache, emit=emit, item_id=item_id)
 
-    def submit(self, request, labels=None, *, observer=None, turn_cache=None, emit=None):
+    def submit(self, request, labels=None, *, observer=None, turn_cache=None, emit=None, item_id=None):
         """执行已装配请求。固定演示沿用契约样例中的 request_id。"""
         context = AgentContext(self.conv_id, request.request_id, self.client.model,
                                self.max_attempts, self.client.provider)
@@ -51,6 +53,8 @@ class ChatSession:
                                        SQLAction(self.resource, self.memory, observer, turn_cache), RenderAction(labels),
                                        TracingMiddleware(self.tracer)).build()
         agent.team.emit = emit
+        agent.team.policy = self.policy
+        agent.team.item_id = request.request_id if item_id is None else item_id
         try:
             return UserProxyAgent(agent).receive(request).content
         finally:
