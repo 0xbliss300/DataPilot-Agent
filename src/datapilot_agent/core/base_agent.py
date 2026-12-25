@@ -2,7 +2,7 @@ import inspect
 
 from .agent import Agent
 from .message import AgentReviewInfo
-from .middleware import BudgetGuardMiddleware, ContractGuardMiddleware, PermissionGuardMiddleware
+from .middleware import MiddlewarePipeline
 from .team import AgentTeam
 from ..action.sql_action import SQLAction
 from ..llm.base import BaseLLMClient
@@ -21,17 +21,11 @@ def _has_explicit_param(fn, name: str) -> bool:
 
 class ConversableAgent(Agent):
     def bind(self, context, memory, client: BaseLLMClient, action: SQLAction, renderer, *middleware):
-        """绑定本次请求使用的客户端、动作和中间件。"""
+        """绑定本次请求使用的客户端、动作和中间件管道。"""
         self.context, self.memory, self.client = context, memory, client
         self.action, self.renderer = action, renderer
-        defaults = []
-        if not any(isinstance(m, BudgetGuardMiddleware) for m in middleware):
-            defaults.append(BudgetGuardMiddleware())
-        if not any(isinstance(m, ContractGuardMiddleware) for m in middleware):
-            defaults.append(ContractGuardMiddleware())
-        if not any(isinstance(m, PermissionGuardMiddleware) for m in middleware):
-            defaults.append(PermissionGuardMiddleware())
-        self.middleware = (*defaults, *middleware)
+        self.pipeline = MiddlewarePipeline.with_defaults(middleware)
+        self.middleware = self.pipeline.middlewares
         return self
 
     def build(self):

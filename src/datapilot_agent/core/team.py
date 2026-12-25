@@ -1,17 +1,25 @@
 """同步编排。每个请求只有一个生成预算，失败、超时与澄清均在这里统一终止。"""
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from dataclasses import replace
-from inspect import getattr_static
 from time import monotonic
 
+from .errors import BudgetExhaustedError
 from .message import AgentMessage, AgentReviewInfo
-from .middleware import TracingMiddleware, stage_budget, extract_usage
+from .middleware import (
+    ActionCall,
+    BudgetGuardMiddleware,
+    ContractGuardMiddleware,
+    LoopGuardMiddleware,
+    MiddlewarePipeline,
+    TracingMiddleware,
+    extract_usage,
+    stage_budget,
+)
 from .state import RunState
 from ..action.base import ActionOutput
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
 from ..resource.base import QueryDenied
-from ..llm.errors import ModelServiceError
 from ..verification.policy import Policy
 
 
@@ -23,62 +31,40 @@ class AgentTeam:
         self.policy = Policy(config=self.context.verification)
         self.item_id = None
         self.clock = clock or monotonic
+        self.pipeline = getattr(analyst, "pipeline", None) or MiddlewarePipeline(analyst.middleware)
 
     def _check_budget(self):
-        self.context.budget.check(self.clock())
+        budget_guard = self.pipeline.get(BudgetGuardMiddleware)
+        if budget_guard is not None:
+            budget_guard.check_budget(self.context)
+        else:
+            self.context.budget.check(self.clock())
 
     def _check_bindings(self):
         """在实际使用前核对模型与策略，兼容不声明版本的旧回放客户端。"""
-        ctx, client = self.context, self.agent.client
-        for key, expected in (("provider", ctx.provider), ("model", ctx.model_version),
-                              ("prompt_version", ctx.prompt_version)):
-            # 避免触发旧客户端 __getattr__ 动态生成不存在的身份属性。
-            if getattr_static(client, key, None) is not None and getattr(client, key) != expected:
-                raise ValueError("INVALID_INPUT")
-        cfg = ctx.verification
-        if ((self.policy.strategy, self.policy.threshold, self.policy.ratio)
-                != (cfg.strategy, cfg.risk_threshold, cfg.probe_budget_ratio)
-                or (cfg.seed is not None and self.policy.config.seed != cfg.seed)):
-            raise ValueError("复查策略与上下文不一致")
+        ContractGuardMiddleware.validate_sql_bindings(self.context, self.agent.client, self.policy)
 
     def _is_nested(self) -> bool:
-        return any(
-            isinstance(guard, TracingMiddleware) and guard.tracer.active
-            for guard in self.agent.middleware
-        )
+        tracing = self.pipeline.get(TracingMiddleware)
+        return bool(tracing and tracing.tracer.active)
 
     def _classify_error(self, stage: str, exc: BaseException) -> str:
-        for guard in self.agent.middleware:
-            code = guard.on_error(self.context, stage, exc)
-            if code:
-                return code
-        if isinstance(exc, TimeoutError):
-            return "TIMEOUT"
-        if isinstance(exc, QueryDenied):
-            return "DENIED"
-        if isinstance(exc, ModelServiceError):
-            return exc.code
-        return "RUNTIME_ERROR" if isinstance(exc, RuntimeError) else "INTERNAL_ERROR"
+        return self.pipeline.classify_error(self.context, stage, exc).code
 
-    def _run_action(self, action_name: str, payload, runner):
-        for guard in self.agent.middleware:
-            guard.before_action(self.context, action_name, payload)
-        self._check_budget()
-        output = runner()
-        self._check_budget()
-        for guard in self.agent.middleware:
-            guard.after_action(self.context, action_name, output)
-        self._check_budget()
-        return output
+    def _run_action(self, action_name: str, payload, runner, *, on_denied=None):
+        state = getattr(self, "state", None)
+        call = ActionCall(
+            name=action_name,
+            payload=payload,
+            stage=state.stage if state else "",
+            attempt=state.attempt if state else 0,
+            candidate_id=state.candidate_id if state else "",
+        )
+        return self.pipeline.run_action(self.context, call, runner, on_denied=on_denied)
 
     @contextmanager
     def span(self, stage, **meta):
-        with ExitStack() as stack:
-            event = {}
-            for guard in self.agent.middleware:
-                record = stack.enter_context(guard.around(self.context, stage, **meta))
-                if record is not None:
-                    event = record
+        with self.pipeline.around(self.context, stage, **meta) as event:
             if self.state.attempt:
                 event["attempt"] = self.state.attempt
             if self.state.candidate_id:
@@ -96,6 +82,7 @@ class AgentTeam:
     def run(self, request):
         """接收一轮提问。重试只替换生成请求，不追加新的用户消息。"""
         self.state = RunState()
+        self.pipeline.reset()
         memory, ctx = self.agent.memory, self.context
         history = memory.history[ctx.conv_id]
         root_stage = "sql.request" if self._is_nested() else "request"
@@ -121,6 +108,7 @@ class AgentTeam:
                         "clarify",
                         request.question,
                         lambda: ClarifierAgent().resolve(memory, request.question),
+                        on_denied=lambda exc: ("DENIED", str(exc)),
                     )
                     if self.emit:
                         self.emit("ClarifierAgent", {"DENIED": "权限拒绝", "UNSUPPORTED": "缺少数据",
@@ -197,9 +185,11 @@ class AgentTeam:
                     stop_reason=self.state.stop_reason,
                 )
                 self.state.seen_failures.clear()
+                self.pipeline.reset()
 
     def _generate(self, request, *, raw=False):
         agent, state = self.agent, self.state
+        loop_guard = self.pipeline.get(LoopGuardMiddleware)
         while True:
             self._check_budget()
             state.attempt = request.attempt
@@ -209,8 +199,7 @@ class AgentTeam:
                 if request.feedback:
                     attempt.update(previous_candidate_id=f"{self.context.request_id}#a{request.attempt - 1}",
                                    revision_reason=request.feedback["code"])
-                for guard in agent.middleware:
-                    guard.before(self.context, request)
+                self.pipeline.before(self.context, request)
                 with self.span(
                     "llm.generate",
                     agent="SQLAnalystAgent",
@@ -229,23 +218,23 @@ class AgentTeam:
                             gen["model_verified"] = getattr(agent.client, "model_verified", False) is True
                             gen["input_tokens"], gen["output_tokens"] = extract_usage(agent.client)
                     self._check_bindings()
-                    for guard in agent.middleware:
-                        guard.after(self.context, response)
+                    self.pipeline.after(self.context, response)
 
                 state.stage = "EXECUTE"
-                try:
-                    output = self._run_action(
-                        "sql",
-                        response.sql,
-                        lambda: agent.act(response, state=state, span=self.span, clock=self.clock),
-                    )
-                except QueryDenied as exc:
+
+                def _on_sql_denied(exc):
                     # 权限预检拒绝时不调用底层资源，同时保留观察者记录与 after_action 钩子。
-                    output = ActionOutput("denied", error_code="DENIED", message=str(exc))
+                    denied_output = ActionOutput("denied", error_code="DENIED", message=str(exc))
                     if getattr(agent.action, "observer", None):
-                        agent.action.observer(response.sql.strip(), output, False)
-                    for guard in agent.middleware:
-                        guard.after_action(self.context, "sql", output)
+                        agent.action.observer(response.sql.strip(), denied_output, False)
+                    return denied_output
+
+                output = self._run_action(
+                    "sql",
+                    response.sql,
+                    lambda: agent.act(response, state=state, span=self.span, clock=self.clock),
+                    on_denied=_on_sql_denied,
+                )
 
                 if output.status == "success":
                     with self.span("review", agent="SQLAnalystAgent") as check:
@@ -282,7 +271,11 @@ class AgentTeam:
                             )
                         decision = state.decision
                         state.risk_tags = decision.risk.tags
-                        repeated = (response.sql.strip(), decision.code) in state.seen_failures
+                        repeated = (
+                            loop_guard.has_failure(response.sql, decision.code)
+                            if loop_guard is not None
+                            else (response.sql.strip(), decision.code) in state.seen_failures
+                        )
                         if not fresh:
                             reason = "ALREADY_VERIFIED" if repeated else "REVISED_UNVERIFIED"
                             VerifierAgent.skipped(self.span, self.policy.strategy, reason)
@@ -305,18 +298,27 @@ class AgentTeam:
                     attempt.update(status=output.status, error_code=output.error_code)
                     raise QueryDenied(output.message) if output.status == "denied" else ValueError(output.message)
 
-                # 只有可修复错误才能进入下一轮。由 AgentTeam 统一决定修订和重复错误终止。
+                # 只有可修复错误才能进入下一轮。由 AgentTeam 与 LoopGuard 统一决定修订和重复错误终止。
                 self._check_budget()
                 key = response.sql.strip(), review.code
                 attempt["error_code"] = review.code
-                if key in state.seen_failures:
+                if loop_guard is not None:
+                    try:
+                        loop_guard.check_failure(response.sql, review.code)
+                    except RuntimeError:
+                        state.stop_reason = "REPEATED_ERROR"
+                        state.stage = "FAILED"
+                        raise
+                elif key in state.seen_failures:
                     state.stop_reason = "REPEATED_ERROR"
                     state.stage = "FAILED"
                     raise RuntimeError("重复生成相同 SQL 和错误，已停止")
                 if state.attempt >= self.context.max_attempts:
                     state.stop_reason = "BUDGET_EXHAUSTED"
                     state.stage = "FAILED"
-                    raise ValueError("查询未通过检查，请换个问法")
+                    raise BudgetExhaustedError("查询未通过检查，请换个问法")
+                if loop_guard is not None:
+                    loop_guard.record_failure(response.sql, review.code)
                 state.seen_failures.add(key)
                 state.feedback = dict(previous_sql=response.sql, code=review.code, hint=hint)
                 attempt["status"] = "retry"

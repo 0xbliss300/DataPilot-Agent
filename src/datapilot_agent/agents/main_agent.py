@@ -6,12 +6,20 @@ import re
 from time import monotonic, perf_counter
 
 from ..core.agent import Agent
-from ..core.middleware import request_span
+from ..core.errors import AgentError, BudgetExhaustedError
+from ..core.middleware import (
+    ActionCall,
+    BudgetGuardMiddleware,
+    ContractGuardMiddleware,
+    LoopGuardMiddleware,
+    MiddlewarePipeline,
+    PermissionGuardMiddleware,
+    TracingMiddleware,
+)
 from ..core.config import ModelConfig
 from .clarifier import ClarifierAgent
 from .planner import PlannerAgent, complete
 from ..resource.schema import SchemaResource
-from ..llm.errors import ModelServiceError
 
 SYSTEM = """你是 DataPilot 的 MainAgent，用用户使用的语言自然回答，可以闲聊、解释概念。
 查数必须调用工具。半年、季度、全年或多月经营分析、最高最低月份必须调用 plan_monthly。
@@ -182,9 +190,18 @@ class MainAgent(Agent):
         )
         sql_model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
         denied = ClarifierAgent.denied(question)
+        pipeline = MiddlewarePipeline([
+            TracingMiddleware(self.session.tracer),
+            BudgetGuardMiddleware(clock=self.clock, max_tool_calls=4),
+            ContractGuardMiddleware(),
+            PermissionGuardMiddleware(),
+            LoopGuardMiddleware(),
+        ])
+        budget_guard = pipeline.get(BudgetGuardMiddleware)
         # 入口拒绝只保留根记录，等待耗时仍计入根。
-        with request_span(self.session.tracer, context.request_id, context.budget,
-                          **context.trace_fields(), agent="MainAgent", queue_detail=not denied) as root:
+        with pipeline.around(
+            context, "request", agent="MainAgent", queue_detail=not denied,
+        ) as root:
             if denied:
                 emit("ClarifierAgent", "权限拒绝")
                 root.update(
@@ -205,7 +222,7 @@ class MainAgent(Agent):
             messages = [dict(role="system", content=SYSTEM), *self.history,
                         dict(role="user", content=question)]
             tool = SalesTool(self.session, emit, parent=context, model=sql_model, clock=self.clock)
-            results, seen = [], set()
+            results = []
             count = 0
             replans = 0
             completed = False
@@ -214,8 +231,8 @@ class MainAgent(Agent):
                 while True:
                     emit("MainAgent", "理解问题，选择是否调用工具" if not results else "根据工具结果继续分析")
                     if len(results) >= 4:
-                        raise RuntimeError("查询次数已达上限，仅展示已执行的结果。未查询的指标无法确认。")
-                    context.budget.check(self.clock())
+                        raise BudgetExhaustedError("查询次数已达上限，仅展示已执行的结果。未查询的指标无法确认。")
+                    budget_guard.check_budget(context)
                     generation = context.child("main")
                     with self.session.tracer.span(
                         generation.request_id, "main.generate", **generation.trace_fields(),
@@ -240,7 +257,11 @@ class MainAgent(Agent):
                             clock=self.clock,
                         )
                         try:
-                            reply = planner.receive(calls[0][1])
+                            reply = pipeline.run_action(
+                                context,
+                                ActionCall("tool.plan_monthly", calls[0][1], stage="planner.run"),
+                                lambda: planner.receive(calls[0][1]),
+                            )
                             completed = True
                         finally:
                             tool.warning |= plan_tool.warning
@@ -249,12 +270,20 @@ class MainAgent(Agent):
                             count += planner.replans
                         break
                     if len(calls) == 1 and calls[0][1].endswith("订单退款净销售额汇总"):
-                        context.budget.check(self.clock())
                         report = calls[0][1]
                         emit("AgentTeam", "合并两个月的订单、实付、退款和净销售额，按实际结果计算")
-                        result = self.send(tool, report)
-                        results.append(result)
-                        context.budget.check(self.clock())
+
+                        def _run_compare():
+                            res = self.send(tool, report)
+                            results.append(res)
+                            return res
+
+                        result = pipeline.run_action(
+                            context,
+                            ActionCall("tool.compare_months", report, stage="tool.compare_months"),
+                            _run_compare,
+                        )
+                        budget_guard.check_budget(context)
                         reply = result["reply"]
                         if "能力" in question or "介绍" in question:
                             reply = "我可以查询订单和退款、比较销售指标，并展示实际执行的 SQL。\n" + reply
@@ -270,39 +299,38 @@ class MainAgent(Agent):
                         emit("MainAgent", "回答完成")
                         break
                     if len(results) + len(calls) > 4:
-                        raise RuntimeError("单轮最多调用四次查询工具，已停止。")
+                        raise BudgetExhaustedError("单轮最多调用四次查询工具，已停止。")
                     messages.append(message)
                     for cid, subquestion in calls:
-                        if subquestion in seen:
-                            raise RuntimeError("MainAgent 重复请求相同查询，已停止。")
-                        seen.add(subquestion)
-                        context.budget.check(self.clock())
-                        result = self.send(tool, subquestion)
-                        results.append(result)
-                        context.budget.check(self.clock())
+                        def _run_query(sq=subquestion):
+                            res = self.send(tool, sq)
+                            results.append(res)
+                            return res
+
+                        result = pipeline.run_action(
+                            context,
+                            ActionCall("tool.query_sales", subquestion, stage="tool.query_sales"),
+                            _run_query,
+                        )
+                        budget_guard.check_budget(context)
                         if result["reason"] == "TIMEOUT":
                             raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
                         if result["reason"] != "SUCCESS":
                             raise RuntimeError(result["reply"] or "查询未完成")
                         messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(result)))
-                context.budget.check(self.clock())
-            except (RuntimeError, TimeoutError) as exc:
+                budget_guard.check_budget(context)
+            except (AgentError, RuntimeError, TimeoutError, ValueError) as exc:
                 completed = False
                 reply = str(exc)
-                if isinstance(exc, TimeoutError):
-                    stop_reason = "TIMEOUT"
-                elif isinstance(exc, ModelServiceError):
-                    stop_reason = exc.code
-                elif str(exc) == "MODEL_MISMATCH":
-                    stop_reason = "MODEL_MISMATCH"
-                elif results and results[-1]["reason"] not in ("", "SUCCESS"):
+                decision = pipeline.classify_error(context, "request", exc)
+                stop_reason = decision.code
+                if stop_reason == "RUNTIME_ERROR" and results and results[-1]["reason"] not in ("", "SUCCESS"):
                     stop_reason = results[-1]["reason"]
-                else:
-                    stop_reason = "RUNTIME_ERROR"
                 root["status"] = "denied" if stop_reason == "DENIED" else "failed"
                 root["error_code"] = stop_reason
                 emit("MainAgent", "本轮停止")
             finally:
+                pipeline.reset()
                 if not stop_reason:
                     if completed:
                         stop_reason = "SUCCESS"

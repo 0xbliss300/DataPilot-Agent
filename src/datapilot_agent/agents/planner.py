@@ -6,11 +6,20 @@ from time import monotonic
 from uuid import uuid4
 
 from ..core.agent import Agent
+from ..core.errors import BudgetExhaustedError, ContractViolationError
 from ..llm.errors import ModelServiceError
 from ..core.budget import TimeBudget
 from ..core.config import ModelConfig
 from ..core.context import AgentContext
-from ..core.middleware import stage_budget, extract_usage
+from ..core.middleware import (
+    ActionCall,
+    BudgetGuardMiddleware,
+    ContractGuardMiddleware,
+    MiddlewarePipeline,
+    PermissionGuardMiddleware,
+    extract_usage,
+    stage_budget,
+)
 
 FIELDS = {
     "net": ("净销售额", "SUM(o.paid_cents-COALESCE(t.r,0))"),
@@ -33,11 +42,11 @@ def month(i):
 def complete(client, messages, context, clock, event, *, tools, client_prompt):
     """主模型与重规划共用调用保护。旧版客户端不接收 timeout 时仍检查返回时刻。"""
     def validate():
-        if (getattr(client, "provider", "openai") != context.provider
-                or getattr(client, "model", "unknown") != context.model_version
-                or getattr(client, "prompt_version", client_prompt) != client_prompt):
+        try:
+            ContractGuardMiddleware.validate_client_identity(context, client, client_prompt=client_prompt)
+        except ContractViolationError:
             event["error_code"] = "MODEL_MISMATCH"
-            raise RuntimeError("MODEL_MISMATCH")
+            raise
 
     event["executed"] = False
     validate()
@@ -96,6 +105,12 @@ class PlannerAgent(Agent):
                                          now=self.clock()),
             )
         self.context = context
+        self.pipeline = MiddlewarePipeline([
+            BudgetGuardMiddleware(clock=self.clock, max_tool_calls=8),
+            ContractGuardMiddleware(),
+            PermissionGuardMiddleware(),
+        ])
+        self._budget_guard = self.pipeline.get(BudgetGuardMiddleware)
 
     def _span(self, stage, **extra):
         if not self.tracer:
@@ -148,8 +163,8 @@ class PlannerAgent(Agent):
 
     def query(self, key, months, alternate=False):
         if len(self.results) >= 8:
-            raise RuntimeError("已达八次计划查询上限，未完成的指标无法确认。")
-        self.context.budget.check(self.clock())
+            raise BudgetExhaustedError("已达八次计划查询上限，未完成的指标无法确认。")
+        self._budget_guard.check_budget(self.context)
         label, expr = FIELDS[key]
         dates = ",".join(f"'{m}'" for m in months)
         group = "substr(o.day,1,7)"
@@ -159,9 +174,17 @@ class PlannerAgent(Agent):
         join = "退款先按订单汇总为 r 再左连接为 t，无退款按零。" if key in ("net", "refunds") else "只查 orders o。"
         q = (f"按月统计{label}，使用 {condition} 筛选并按月份分组。{join}"
              f"依次输出 {group}、{expr}，每月一行。")
-        result = self.send(self.tool, q)
-        self.results.append(result)
-        self.context.budget.check(self.clock())
+        def _run_query():
+            res = self.send(self.tool, q)
+            self.results.append(res)
+            return res
+
+        result = self.pipeline.run_action(
+            self.context,
+            ActionCall("tool.query_sales", q, stage="planner.query"),
+            _run_query,
+        )
+        self._budget_guard.check_budget(self.context)
         if result["reason"] == "TIMEOUT":
             raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
         if result["reason"] not in ("SUCCESS", "BUDGET_EXHAUSTED", "REPEATED_ERROR", "QUERY_LIMIT"):

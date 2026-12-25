@@ -39,7 +39,15 @@ class ClarifyAction:
             FROM orders o LEFT JOIN r ON r.order_id=o.id
             WHERE substr(o.day,1,7) IN ('{self.target}','{self.baseline}')
             GROUP BY 1 ORDER BY 1"""
-        result = agent.action.run(agent.context, sql, state=state, span=span, clock=clock)
+        team = getattr(agent, "team", None)
+        if team is not None:
+            result = team._run_action(
+                "sql",
+                sql,
+                lambda: agent.action.run(agent.context, sql, state=state, span=span, clock=clock),
+            )
+        else:
+            result = agent.action.run(agent.context, sql, state=state, span=span, clock=clock)
         if result.status != "success":
             state.stop_reason = result.error_code
             raise ValueError(result.message)

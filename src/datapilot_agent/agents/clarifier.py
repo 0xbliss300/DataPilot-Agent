@@ -2,14 +2,14 @@
 import re
 
 from ..action.clarify_action import ClarifyAction
+from ..core.sql_precheck import is_denied_question
 
 
 class ClarifierAgent:
     @staticmethod
     def denied(text):
         """在外部委派前先拦截明确的越权请求。"""
-        return bool(re.search(r"用户表|隐私表|密码|手机号|sqlite_(?:master|schema)|users_secret|删除表|删库",
-                              re.sub(r"\s+", "", text), re.I))
+        return is_denied_question(text)
 
     def resolve(self, memory, question):
         """返回提前回复的代码和内容，或返回已确认的月度查询动作。"""

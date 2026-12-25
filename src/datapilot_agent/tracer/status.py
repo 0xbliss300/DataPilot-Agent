@@ -133,6 +133,8 @@ def normalize_status(event, exc):
         status, code = "denied", "DENIED"
     elif exc is not None and stage in ("probe.build", "probe.execute"):
         status, code = "failed", "PROBE_ERROR"
+    elif exc is not None and type(exc_code := _as_str(getattr(exc, "code", None))) is str and exc_code in ERROR_CODES:
+        status, code = ("denied" if exc_code == "DENIED" else "failed"), exc_code
     elif isinstance(exc, (ConnectionError, httpx.TransportError)):
         status, code = "failed", "NETWORK_ERROR"
     elif isinstance(exc, httpx.HTTPStatusError):
