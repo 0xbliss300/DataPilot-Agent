@@ -1,15 +1,19 @@
 """本机聊天页面。只接受自然语言问题，复用 Agent 的受限执行链路。"""
 from collections import OrderedDict
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from threading import Lock
-from time import perf_counter
+from threading import Lock, TIMEOUT_MAX
+from time import monotonic, perf_counter
 from uuid import uuid4
 
 import httpx
 
 from .qa import ChatSession
+from .core.budget import TimeBudget
+from .core.middleware import request_span
+from .tracer.tracer import Tracer
 from .agents.main_agent import MainAgent, SalesTool
 from .agents.user_proxy import UserProxyAgent
 from .resource.sqlite_db import SQLiteResource
@@ -22,13 +26,16 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
 class Conversations:
     """单卡串行请求，最多保留 32 个会话的追问上下文。"""
 
-    def __init__(self, client, db, main_factory=None, *, trace_path=None, request_timeout=None, clock=None):
+    def __init__(self, client, db, main_factory=None, *, trace_path=None, request_timeout=None, clock=None, config=None):
         if client.provider != "local":
             raise ValueError("网页仅使用本地 SQL 模型，请设置 LLM_PROVIDER=local")
         self.client, self.db, self.main_factory = client, db, main_factory
         self.trace_path = trace_path
-        self.request_timeout = request_timeout
-        self.clock = clock
+        self.config = config
+        self.request_timeout = (config.request_timeout if config else 120.0) if request_timeout is None else request_timeout
+        self.clock = clock or monotonic
+        # 未入场请求没有会话，单独保留排队失败记录以便写入失败后重试。
+        self.queue_tracer = Tracer(client.provider, clock=self.clock)
         self.sessions = OrderedDict()
         self.lock = Lock()
 
@@ -41,7 +48,30 @@ class Conversations:
 
     def ask(self, sid, question, dual=False, notify=None):
         """会话创建时锁定模式，避免将本地历史意外发给外部服务。"""
-        with self.lock:
+        # 从排队开始计时。超时的请求不会创建会话或占用模型。
+        start = perf_counter()
+        budget = TimeBudget.create(self.request_timeout, now=self.clock())
+        acquired = False
+        try:
+            acquired = self.lock.acquire(timeout=min(TIMEOUT_MAX, budget.check(self.clock())))
+            budget = replace(budget, queue_ended_at=self.clock())
+            budget.check(budget.queue_ended_at)
+            if not acquired:
+                raise TimeoutError
+        except TimeoutError:
+            if acquired:
+                self.lock.release()
+            # 不读写未持锁会话，也不将浏览器传入的 sid 当作可信追踪标识。
+            if budget.queue_ended_at is None:
+                budget = replace(budget, queue_ended_at=self.clock())
+            rid = uuid4().hex
+            with request_span(self.queue_tracer, rid, budget, agent="Web", root_request_id=rid,
+                              deadline=budget.deadline, queue_timeout=True):
+                pass
+            if self.trace_path is not None:
+                self.queue_tracer.release(self.trace_path)
+            return {"error": "请求排队超时，请重试。", "reason": "TIMEOUT"}
+        try:
             if sid and sid not in self.sessions:
                 return {"error": "会话已过期，请新建对话。"}
             if not sid:
@@ -49,9 +79,12 @@ class Conversations:
                 if dual and not main:
                     return {"error": "请先配置支持工具调用的 OPENAI_* 接口。"}
                 sid = uuid4().hex
+                limits = self.config.execution if self.config else None
                 session = ChatSession(
                     self.client,
-                    SQLiteResource(self.db),
+                    SQLiteResource(self.db, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
+                    if limits else SQLiteResource(self.db),
+                    config=self.config,
                     request_timeout=self.request_timeout,
                     clock=self.clock,
                 )
@@ -66,7 +99,6 @@ class Conversations:
             if dual != bool(agent):
                 return {"error": "切换模式请新建对话。"}
             events = []
-            start = perf_counter()
 
             def emit(name, detail):
                 event = dict(name=name, detail=detail, seconds=round(perf_counter() - start, 2))
@@ -75,20 +107,25 @@ class Conversations:
                     notify({"event": event})
 
             try:
+                budget.check(self.clock())
                 if agent:
-                    result = UserProxyAgent(agent).receive((question, emit))
+                    result = UserProxyAgent(agent).receive((question, emit, budget))
                 else:
-                    result = SalesTool(session, emit).receive(question)
+                    result = SalesTool(session, emit, budget=budget).receive(question)
                     result["main_calls"] = 0
                 return dict(result, session=sid, events=events, elapsed=round(perf_counter() - start, 2))
             finally:
                 if self.trace_path is not None:
                     session.tracer.release(self.trace_path)
+        except TimeoutError:
+            return {"error": "请求超时，请重试。", "session": sid, "reason": "TIMEOUT"}
+        finally:
+            self.lock.release()
 
 
-def make_server(client, db, port=7860, main_factory=None, *, trace_path=None):
+def make_server(client, db, port=7860, main_factory=None, *, trace_path=None, config=None):
     """绑定回环接口，限制 Host 和来源，拒绝跨站调用。"""
-    chats = Conversations(client, db, main_factory, trace_path=trace_path)
+    chats = Conversations(client, db, main_factory, trace_path=trace_path, config=config)
 
     class Handler(BaseHTTPRequestHandler):
         def send(self, value, status=200, mime="application/json"):

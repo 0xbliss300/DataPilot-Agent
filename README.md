@@ -48,7 +48,7 @@ DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询�
 | 执行查询 | [SQLAction](src/datapilot_agent/action/sql_action.py)        | 先查缓存，再通过 [SQLiteResource](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询。数据库按表、列和函数授权，默认限时 2 秒，最多返回 100 行。 |
 | 返回结果 | [RenderAction](src/datapilot_agent/action/render_action.py)  | 普通查询通过检查后输出 Markdown 表格，空结果正常返回。指定的两月对比另有验证步骤。                                                                       |
 
-**修复预算**包含首次生成。离线演示只生成一次，命令行问答最多生成两次。遇到可修复的字段或语法错误时，模型会收到上次 SQL 和错误提示。相同 SQL 再次出现相同错误时停止重试。权限拒绝、超时和结果超限直接终止查询。
+**修复预算**包含首次生成。离线演示只生成一次，命令行和网页默认每个 SQL 子任务最多生成两次。遇到可修复的字段或语法错误时，模型会收到上次 SQL 和错误提示。相同 SQL 再次出现相同错误时停止重试。权限拒绝、超时和结果超限直接终止查询。
 
 ### 两月对比如何核对
 
@@ -205,6 +205,21 @@ python -X utf8 -m datapilot.serve
 
 远程地址须使用 HTTPS。填写 API 根地址（通常含 `/v1`），客户端会追加 `/chat/completions` 或 `/messages`。请只使用可信服务，密钥保存在本机。模型会收到问题、表结构和业务规则，修复时还会收到上次 SQL 和错误提示。
 
+### 在线请求配置
+
+命令行与网页启动时按以下优先级读取配置。显式参数优先，其次是环境变量（同名时进程环境覆盖本地 `.env`），然后是 [configs/default.yaml](configs/default.yaml)，最后使用内置默认值。服务地址和密钥只从环境或 `.env` 读取。离线演示和批次评测沿用各自的预算。
+
+| 配置项 | 默认值 | 环境变量 |
+| --- | --- | --- |
+| 整轮请求时间 | 120 秒 | `DATAPILOT_REQUEST_TIMEOUT` |
+| 单次模型调用 | 60 秒 | `DATAPILOT_LLM_TIMEOUT` |
+| 单次 SQL 执行 | 2 秒 | `DATAPILOT_SQL_TIMEOUT` |
+| 查询返回行数上限 | 100 | `DATAPILOT_MAX_ROWS` |
+| 每个 SQL 子任务的生成次数上限 | 2 | `DATAPILOT_MAX_ATTEMPTS` |
+| 复查策略、风险阈值、复查比例 | F、0.5、0.3 | `DATAPILOT_STRATEGY`、`DATAPILOT_RISK_THRESHOLD`、`DATAPILOT_PROBE_BUDGET_RATIO` |
+
+例如，运行 `python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "查询订单数"`，本轮总预算为 30 秒。网页从等待模型队列开始计时。主模型、重规划、SQL 修订、核对和探针共用一个截止时间，每次调用最多使用剩余时间。旧客户端若不支持中途取消，程序在调用返回时丢弃超时结果并停止后续任务。
+
 ### 命令行问答
 
 回到 DataPilot-Agent 根目录，在已激活的 `datapilot-agent` 环境中运行。第一条命令执行单题，第二条进入交互会话。
@@ -292,6 +307,8 @@ python -X utf8 scripts/web_chat.py
 
 ## 会话与追踪
 
+网页追踪写入 `reports/web-trace.jsonl`。`conv_id` 标识会话，`root_request_id` 标识一次用户提问，`parent_request_id` 对应直接委派方。主模型生成、规划和各 SQL 子任务分别有自己的 `request_id`。同一 SQL 任务的修订沿用编号，用 `candidate_id` 区分候选。主模型、规划和本机 SQL 分别使用 `main-v1`、`planner-v1`、`sql-local-v1` 提示版本。客户端声明与冻结配置冲突时停止。HTTP 返回的模型标识与请求不符也会终止，未返回标识时记录 `model_verified=false`。
+
 [会话记忆](src/datapilot_agent/memory/session_memory.py) 按会话、请求、快照、权限版本和去除首尾空白的 SQL 缓存成功与失败结果。交互入口每轮结束后释放缓存，保留最多 40 条消息。连续两次输入同样的问题仍会发起两次独立查询。下表是[底层回放测试](tests/test_demo.py)，它刻意复用请求编号与同一份内存，验证缓存的作用范围。
 
 | 请求顺序 | 会话 | 结果来源           | 累计查询次数 |
@@ -302,16 +319,32 @@ python -X utf8 scripts/web_chat.py
 
 [追踪器](src/datapilot_agent/tracer/tracer.py) 将离线演示和命令行问答两个入口的记录分别追加到 `reports/demo-trace.jsonl` 和 `reports/chat-trace.jsonl`。按 `trace_id` 分组，用 `parent_span_id` 还原父子关系。每次生成记录 `llm.generate`，缓存命中记作 `sql.cache`，不会再产生 `sql.execute`。日志不写入问题、SQL、查询结果和密钥。
 
-<details>
-<summary>查看最近一次演示的追踪记录</summary>
+### 离线排查一次请求
+
+在仓库根目录激活 `datapilot-agent` 环境。下面的命令只读取本地日志，无需连接模型和数据库。
 
 ```bash
-python -X utf8 -c "from pathlib import Path; print(Path('reports/demo-trace.jsonl').read_text(encoding='utf8').splitlines()[-1])"
+conda activate datapilot-agent
+python -X utf8 scripts/trace.py list --limit 5
+python -X utf8 scripts/trace.py show --last
+python -X utf8 scripts/trace.py show --trace-id <trace_id>
+python -X utf8 scripts/trace.py stats
+python -X utf8 scripts/trace.py errors
+python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl
 ```
 
-最后一行是 request 根记录。elapsed_ms 表示整次请求的耗时，包含子阶段。llm_calls 为生成调用次数，sql_calls 为进入资源执行器的次数（含被拒绝与失败的调用），cache_hits 为缓存命中数。SQLiteResource.executions 单独统计驱动 execute 成功返回的次数。
+默认合并 `reports/` 下的 `chat-trace.jsonl`、`web-trace.jsonl` 和 `demo-trace.jsonl`。重复使用 `--file` 可选择多个文件。每条完成的链路在同目录的 `*-summary.jsonl` 中另存一行汇总。命令从原始阶段记录重新计算，按 `(trace_id, span_id)` 去重，跳过坏行、缺根、多根、断链和环。请使用项目生成的脱敏日志，避免在自定义标识中放入个人信息。
 
-</details>
+先从 `list` 复制编号替换 `<trace_id>`，用 `show` 查看终态、模型版本、风险标签和候选修订关系。根耗时 `end_to_end_ms` 包含排队。阶段耗时包含子阶段，`self_ms` 扣除直接子阶段覆盖的时间。按请求统计各类耗时的总量、均值和最近秩 P50、P95，`samples` 给出有效样本数。离线 Mock 的耗时不能代表真实模型服务。
+
+| 指标 | 统计口径 |
+|---|---|
+| 模型与 Token | 主生成、重规划、SQL 生成分别计数，每次实际调用只计一次。仅当输入、输出用量都已报告才计入 `usage_reported_calls`。缺报时 `total_tokens` 为 `null`，已知部分见 `known_input_tokens`、`known_output_tokens`。 |
+| 查库与修订 | 业务 SQL 按实际进入资源执行器的次数统计，包含进入后失败的调用。探针 SQL 和缓存命中单列。`retry_count` 统计第 2 次及后续实际 SQL 生成。 |
+| 复查 | 策略选中计一次触发。探针通过或找到反例计一次完成。跳过、不适用和运行错误分别统计。一次复查可以执行多条探针 SQL。`revised_unverified` 表示修订结果未再次复查。 |
+| 错误 | `errors` 按根请求区分已恢复（recovered）、带警告（warning）和终态失败或拒绝（terminal）。同一错误码沿父子节点传播只计一条链。 |
+
+旧日志缺少 UTC 时，工具按文件修改时间和行序近似排序，优先展示有时间戳的新记录。旧版探针只记录汇总次数时保留该值，缺失的探针耗时和排队耗时不参加分位数计算。缺失的阶段明细无法还原，损坏的叶记录可能导致少计。
 
 ## 运行测试
 

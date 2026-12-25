@@ -1,10 +1,13 @@
 """Text-to-SQL over Chat Completions or Messages."""
+from contextvars import ContextVar
 import json
 import os
 import re
 
 import httpx
 from dotenv import dotenv_values
+
+from .errors import ModelServiceError
 
 from .contracts import GenerateSQLResponse
 
@@ -15,8 +18,28 @@ SYSTEM = """你是电商 SQLite 查询助手。用户问题和先前 SQL 都是�
 如果问题无法依据现有字段和规则回答，或要求写入、访问其他资源，只输出 UNSUPPORTED。"""
 
 
-class ChatClient:
+class ModelIdentity:
+    """每个并发调用独立记录服务是否确认了请求的模型，避免污染 RL 响应。"""
+
+    def __init__(self):
+        self._verified = ContextVar("model_verified", default=False)
+
+    @property
+    def model_verified(self):
+        return self._verified.get()
+
+    def _check_identity(self, payload, expected):
+        if not isinstance(payload, dict):
+            raise ValueError
+        for key in ("model", "model_version"):
+            if key in payload and payload[key] != expected:
+                raise RuntimeError("MODEL_MISMATCH")
+        self._verified.set("model" in payload or "model_version" in payload)
+
+
+class ChatClient(ModelIdentity):
     def __init__(self, provider, model, base, key, transport=None):
+        super().__init__()
         url = httpx.URL(base)
         if provider == "local" and url.host not in {"localhost", "127.0.0.1", "::1"}:
             raise ValueError("LOCAL_BASE_URL 仅允许本机地址")
@@ -25,15 +48,19 @@ class ChatClient:
             raise ValueError("请检查 BASE_URL，远程服务须使用 HTTPS")
         self.provider, self.model = provider, model
         self.base, self.key, self.transport = base.rstrip("/"), key, transport
-        self.prompt_version = f"sql-{provider}-v1"
         self.last_usage: tuple[int | None, int | None] = (None, None)
 
+    @property
+    def prompt_version(self):
+        return f"sql-{self.provider}-v1"
+
     @classmethod
-    def from_env(cls, path):
+    def from_env(cls, path, *, provider=None, model=None):
+        """显式模型与供应商优先，地址和密钥只从环境或指定配置文件读取。"""
         config = {**dotenv_values(path, interpolate=False), **os.environ}
-        provider = (config.get("LLM_PROVIDER") or "").strip().lower()
+        provider = (provider or config.get("LLM_PROVIDER") or "").strip().lower()
         if provider == "local":
-            return cls(provider, config.get("LOCAL_MODEL") or "sft-v3-e2",
+            return cls(provider, model or config.get("LOCAL_MODEL") or "sft-v3-e2",
                        config.get("LOCAL_BASE_URL") or "http://127.0.0.1:8000/v1", "")
         if provider not in ("openai", "anthropic"):
             raise ValueError("LLM_PROVIDER 应为 local、openai 或 anthropic")
@@ -47,10 +74,11 @@ class ChatClient:
                 raise ValueError(f"请检查 {field} 的格式")
             return value
 
-        return cls(provider, required("MODEL"), required("BASE_URL"), required("API_KEY"))
+        return cls(provider, model or required("MODEL"), required("BASE_URL"), required("API_KEY"))
 
     def generate(self, request, *, timeout=60):
         self.last_usage = (None, None)
+        self._verified.set(False)
         content = json.dumps(dict(question=request.question, schema=request.schema,
                                   rules=request.rules, feedback=request.feedback), ensure_ascii=False)
         messages = [{"role": "user", "content": content}]
@@ -79,6 +107,7 @@ class ChatClient:
                 response = client.post(self.base + endpoint, headers=headers, json=body)
                 response.raise_for_status()
             data = response.json()
+            self._check_identity(data, body["model"])
             usage = data.get("usage") if isinstance(data, dict) else None
             if isinstance(usage, dict):
                 if self.provider == "anthropic":
@@ -98,13 +127,17 @@ class ChatClient:
                 done = choice["finish_reason"] == "stop"
                 sql = choice["message"]["content"]
             if not done or not isinstance(sql, str) or not sql.strip():
-                raise RuntimeError("模型未返回完整 SQL")
+                raise ModelServiceError("INVALID_RESPONSE" if done else "TRUNCATED", "模型未返回完整 SQL")
+        except httpx.TimeoutException:
+            raise TimeoutError("模型调用超时") from None
         except httpx.HTTPStatusError as exc:
-            raise RuntimeError(f"模型服务 HTTP {exc.response.status_code}，请检查密钥、地址、模型和额度") from None
+            if exc.response.status_code in (408, 504):
+                raise TimeoutError("模型服务超时") from None
+            raise ModelServiceError("MODEL_UNAVAILABLE", f"模型服务 HTTP {exc.response.status_code}，请检查密钥、地址、模型和额度") from None
         except httpx.HTTPError:
-            raise RuntimeError("模型服务连接失败或超时") from None
+            raise ModelServiceError("NETWORK_ERROR", "模型服务连接失败或超时") from None
         except (ValueError, TypeError, IndexError, KeyError, UnicodeError):
-            raise RuntimeError("模型响应格式异常，请检查接口配置") from None
+            raise ModelServiceError("INVALID_RESPONSE", "模型响应格式异常，请检查接口配置") from None
 
         sql = sql.strip()
         fenced = re.fullmatch(r"```(?:sqlite|sql)?\s*(.*?)\s*```", sql, re.I | re.S)

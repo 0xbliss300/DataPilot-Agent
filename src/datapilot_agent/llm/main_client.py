@@ -6,7 +6,9 @@ import os
 import httpx
 from dotenv import dotenv_values
 
-from .chat import ChatClient
+from .errors import ModelServiceError
+
+from .chat import ChatClient, ModelIdentity
 
 
 TOOL = {
@@ -40,8 +42,11 @@ PLAN = dict(type="function", function=dict(
                                         enum=["net", "orders", "refunds", "paid"]), minItems=1, maxItems=4)))))
 
 
-class MainClient:
+class MainClient(ModelIdentity):
+    prompt_version = "main-v1"
+
     def __init__(self, path, transport=None):
+        super().__init__()
         # 复用已有的 URL 和密钥校验，不改变 SQL 模型的 provider。
         config = {**dotenv_values(path, interpolate=False), **os.environ}
         self.model = (config.get("OPENAI_MODEL") or "").strip()
@@ -51,12 +56,12 @@ class MainClient:
             raise ValueError("请在 .env 配置 OPENAI_BASE_URL、OPENAI_MODEL 和 OPENAI_API_KEY")
         self.api = ChatClient("openai", self.model, base, key, transport)
         self.provider = "openai"
-        self.prompt_version = "main-v1"
         self.last_usage: tuple[int | None, int | None] = (None, None)
 
     def complete(self, messages, *, tools=True, timeout=60):
         """返回助手消息和经白名单校验的调用列表。服务端错误正文不进入网页。"""
         self.last_usage = (None, None)
+        self._verified.set(False)
         body = dict(model=self.model, messages=messages)
         if tools:
             body.update(tools=[PLAN, COMPARE, TOOL], tool_choice="auto")
@@ -66,6 +71,7 @@ class MainClient:
                                 headers={"Authorization": "Bearer " + self.api.key})
                 res.raise_for_status()
             payload = res.json()
+            self._check_identity(payload, body["model"])
             usage = payload.get("usage") if isinstance(payload, dict) else None
             if isinstance(usage, dict):
                 in_tok = usage.get("prompt_tokens", usage.get("input_tokens"))
@@ -115,9 +121,13 @@ class MainClient:
                 clean.append(dict(id=cid, type="function", function=dict(
                     name=function["name"], arguments=function["arguments"])))
             return dict(role="assistant", content=text or None, tool_calls=clean), parsed
+        except httpx.TimeoutException:
+            raise TimeoutError("主模型调用超时") from None
         except httpx.HTTPStatusError as exc:
-            raise RuntimeError(f"MainAgent HTTP {exc.response.status_code}，请检查密钥、模型和工具调用支持。") from None
+            if exc.response.status_code in (408, 504):
+                raise TimeoutError("主模型服务超时") from None
+            raise ModelServiceError("MODEL_UNAVAILABLE", f"MainAgent HTTP {exc.response.status_code}，请检查密钥、模型和工具调用支持。") from None
         except httpx.HTTPError:
-            raise RuntimeError("MainAgent 连接失败或超时，请检查通用模型接口。") from None
+            raise ModelServiceError("NETWORK_ERROR", "MainAgent 连接失败或超时，请检查通用模型接口。") from None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-            raise RuntimeError("MainAgent 响应不完整或工具参数无效，请检查接口的工具调用支持。") from None
+            raise ModelServiceError("INVALID_RESPONSE", "MainAgent 响应不完整或工具参数无效，请检查接口的工具调用支持。") from None

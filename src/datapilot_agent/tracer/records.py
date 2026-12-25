@@ -1,0 +1,107 @@
+"""版本化追踪快照。导入旧日志与实时写入共用同一字段、类型及取值边界。"""
+from dataclasses import dataclass
+import re
+
+from .status import CATEGORIES, STATUSES, STOP_REASONS, VERDICTS
+
+SCHEMA_VERSION = "2"
+_BOOL = set("""ok cache_hit model_verified read_only executed triggered eligible completed
+              counterexample warning revised_unverified approved""".split())
+_COUNT = set("""attempt input_tokens output_tokens max_attempts max_rows main_calls replans tool_calls
+               llm_calls sql_calls probe_calls cache_hits snapshot_index seed""".split())
+_NUM = set("""deadline llm_timeout sql_timeout stage_timeout elapsed_ms self_ms start_offset_ms
+              end_offset_ms budget_total_ms budget_remaining_before_ms budget_remaining_after_ms
+              queue_ms""".split())
+_RATIO = {"risk", "risk_threshold", "probe_budget_ratio"}
+_LABEL = set("""conv_id request_id root_request_id parent_request_id candidate_id previous_candidate_id
+                snapshot_id permission_version model_version prompt_version
+                trace_id span_id parent_span_id""".split())
+_REASON = STOP_REASONS | set("""DISABLED NOT_APPLICABLE ALREADY_VERIFIED REVISED_UNVERIFIED
+    NOT_SELECTED QUOTA_USED SELECTED SAMPLED NOT_SAMPLED BELOW_THRESHOLD THRESHOLD_MET MATCH
+    MISMATCH UNAVAILABLE STRATEGY_F EMPTY_RESULT UNSUPPORTED_METRIC UNSUPPORTED_SHAPE UNSUPPORTED_SCHEMA ALREADY_REVIEWED""".split())
+_ENUM = {
+    "stage": set("""request queue.wait main.generate planner.run planner.validate planner.check
+                  planner.replan tool.query_sales tool.compare_months sql.request resolve monthly
+                  monthly.verify attempt llm.generate sql.execute sql.cache verify review render
+                  risk.score policy.decide probe.build probe.execute verify.decision unknown""".split()),
+    "agent": set("""Web MainAgent PlannerAgent AgentTeam SalesTool ClarifierAgent ClarifyAction
+                  SQLAnalystAgent SQLAction VerifierAgent RenderAction""".split()),
+    "agent_name": {"main", "planner", "sql_analyst"},
+    "tool_name": {"query_sales", "compare_months"},
+    "provider": {"mock", "local", "openai", "anthropic", "dual", "unknown"},
+    "source": {"mock", "local", "openai", "anthropic", "dual", "unknown"},
+    "schema_version": {SCHEMA_VERSION}, "status": STATUSES, "verdict": VERDICTS,
+    "error_category": set(CATEGORIES.values()), "error_code": STOP_REASONS,
+    "stop_reason": STOP_REASONS, "revision_reason": STOP_REASONS, "reason": _REASON,
+    "dialect": {"sqlite"}, "strategy": {"F", "H", "I"},
+    "run_stage": set("RECEIVED RESOLVE GENERATE EXECUTE VERIFY RENDER WAIT_USER FAILED DONE DENIED".split()),
+    "monthly_source": {"model", "fallback"}, "metric": {"net", "paid", "refunds", "orders"},
+    "rule": {"NET_SALES", "DUPLICATED_ORDER_AMOUNT", "NET_SALES_MISMATCH"},
+    "replan_strategy": {"RANGE", "SPLIT"},
+}
+_LIST = {"tags": {"refund_fanout", "nullable_side_filtered", "distinct_amount", "inclusive_month_end"},
+         "warning_codes": {"PROBE_ERROR", "REVISED_UNVERIFIED"}}
+_UTC = {"started_at", "ended_at"}
+ALLOWED_FIELDS = frozenset(_BOOL | _COUNT | _NUM | _RATIO | _LABEL | _ENUM.keys() | _LIST.keys() | _UTC)
+_SENSITIVE = re.compile(r"sk-|secret|password|api[_-]?key|bearer|select|insert|delete|drop|update|token", re.I)
+
+
+def sanitize_span(row):
+    """仅接受平铺字典；丢弃非法值，列表只保留已登记标签，缺失用量允许 null。"""
+    out = {}
+    for key, v in row.items():
+        if type(key) is not str or key not in ALLOWED_FIELDS:
+            continue
+        if v is None:
+            if key not in {"stage", "status", "schema_version", "trace_id", "span_id"}:
+                out[key] = None
+        elif key in _BOOL and type(v) is bool:
+            out[key] = v
+        elif key in _COUNT and type(v) is int and 0 <= v < 2**63:
+            out[key] = v
+        elif (key in _NUM or key in _RATIO) and type(v) in (float, int) and 0 <= v <= (1 if key in _RATIO else 1e18):
+            out[key] = v
+        elif key in _LIST and type(v) in (tuple, list):
+            out[key] = list(dict.fromkeys(x for x in v[:34] if type(x) is str and x in _LIST[key]))
+        elif type(v) is str:
+            if key in _ENUM and v in _ENUM[key]:
+                out[key] = v
+            elif (key == "model_version" and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}/[a-zA-Z0-9._:-]{1,96}", v)
+                  and not _SENSITIVE.search(v)):
+                out[key] = v
+            elif (key in _LABEL and re.fullmatch(r"[a-zA-Z0-9._:#-]{1,128}", v)
+                  and not _SENSITIVE.search(v)):
+                out[key] = v
+            elif key in _UTC and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,15}Z", v):
+                out[key] = v
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class SpanRecord:
+    """结束后只存不可变标量和元组。兼容字典视图每次都创建独立副本。"""
+    trace_id: str
+    span_id: str
+    stage: str
+    schema_version: str
+    parent_span_id: str | None
+    status: str
+    elapsed_ms: float
+    self_ms: float
+    fields: tuple
+
+    @classmethod
+    def from_event(cls, event):
+        """冻结清洗后的事件；由 Tracer 提供不可覆盖的链路标识。"""
+        row = sanitize_span(event)
+        return cls(row.pop("trace_id"), row.pop("span_id"), row.pop("stage", "unknown"),
+                   row.pop("schema_version"), row.pop("parent_span_id"), row.pop("status"),
+                   row.pop("elapsed_ms"), row.pop("self_ms"),
+                   tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in row.items()))
+
+    def to_dict(self):
+        """返回适合 JSON 编码的平铺副本。"""
+        return dict(trace_id=self.trace_id, span_id=self.span_id, stage=self.stage,
+                    schema_version=self.schema_version, parent_span_id=self.parent_span_id,
+                    status=self.status, elapsed_ms=self.elapsed_ms, self_ms=self.self_ms,
+                    **{k: list(v) if isinstance(v, tuple) else v for k, v in self.fields})

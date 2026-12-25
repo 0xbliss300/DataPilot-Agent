@@ -1,20 +1,16 @@
-# DataPilot-Agent 默认配置
-
+# 仅用于在线入口。模型和模板随服务选择，避免覆盖 .env 的实际模型。
+request_timeout: 120
 model_service:
-  mode: mock                       # mock | http | vllm
-  base_url: http://127.0.0.1:8000
-  model_version: grpo-v1
-  timeout_seconds: 30
+  timeout_seconds: 60
 
 execution:
   dialect: sqlite
   read_only: true
-  max_attempts: 3                  # 首次生成 + 最多 2 次修订
-  max_exec_per_candidate: 1        # 每个候选 SQL 严格只执行一次业务查询
-  timeout_seconds: 5
-  max_rows: 200
+  max_attempts: 2
+  timeout_seconds: 2
+  max_rows: 100
 
 verification:
-  strategy: F                      # F(仅报错修复) | H(随机复查) | I(风险排序复查)
+  strategy: F
   risk_threshold: 0.5
   probe_budget_ratio: 0.3

@@ -2,17 +2,30 @@
 from random import Random
 
 
+from ..core.config import VerificationConfig
+
+
 class Policy:
-    def __init__(self, strategy="F", *, threshold=.5, seed=None, ratio=.3):
-        """在线 I 使用风险阈值，H 按比例抽样。参数越界拒绝运行。"""
-        if strategy not in ("F", "H", "I") or not 0 <= threshold <= 1 or not 0 <= ratio <= 1:
-            raise ValueError("策略须为 F/H/I，阈值和比例须在 [0,1]")
-        self.strategy = strategy
-        self.threshold = threshold
-        self.ratio = ratio
-        self.random = Random(seed)
+    def __init__(self, strategy=None, *, threshold=None, seed=None, ratio=None, config=None):
+        """冻结复查参数，仅抽样器、题集和已用资格归本实例持有。"""
+        if config is None:
+            config = VerificationConfig(
+                "F" if strategy is None else strategy, .5 if threshold is None else threshold,
+                .3 if ratio is None else ratio, seed,
+            )
+        elif not isinstance(config, VerificationConfig) or any(
+            x is not None for x in (strategy, threshold, seed, ratio)
+        ):
+            raise ValueError("复查配置无效或重复")
+        self._config = config
+        self.random = Random(config.seed)
         self.selected = None
         self.used = set()
+
+    config = property(lambda self: self._config)
+    strategy = property(lambda self: self.config.strategy)
+    threshold = property(lambda self: self.config.risk_threshold)
+    ratio = property(lambda self: self.config.probe_budget_ratio)
 
     @classmethod
     def batch(cls, strategy, scores, *, ratio=.3, seed=42):
@@ -31,14 +44,22 @@ class Policy:
 
     def claim(self, item_id, risk):
         """同步编排中每道入选题最多消耗一次双快照资格，包括探针失败。"""
+        return self.decide(item_id, risk)[0]
+
+    def decide(self, item_id, risk):
+        """一次性返回是否触发与原因。随机抽样和批次扣款均只发生一次。"""
+        if self.strategy == "F":
+            return False, "DISABLED"
         if self.selected is not None:
-            if item_id not in self.selected or item_id in self.used:
-                return False
+            if item_id not in self.selected:
+                return False, "NOT_SELECTED"
+            if item_id in self.used:
+                return False, "QUOTA_USED"
             self.used.add(item_id)
-            return True
+            return True, "SELECTED"
         if self.strategy == "H":
-            return self.random.random() < self.ratio
-        return self.strategy == "I" and risk >= self.threshold
+            return (True, "SAMPLED") if self.random.random() < self.ratio else (False, "NOT_SAMPLED")
+        return (True, "THRESHOLD_MET") if risk >= self.threshold else (False, "BELOW_THRESHOLD")
 
 
 def revision_stats(outcomes):

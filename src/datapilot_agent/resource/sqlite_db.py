@@ -2,10 +2,11 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import math
 import re
 from time import monotonic
 from ..action.base import QueryResult
-from .base import QueryDenied, QueryError
+from .base import QueryDenied, QueryError, QueryTimeout
 from .schema import SchemaResource
 
 
@@ -77,11 +78,14 @@ class SQLiteResource:
         limit = self.timeout_seconds if timeout is None else timeout
         return sqlite3.connect(self.uri, uri=True, timeout=limit)
 
-    def execute(self, sql, *, timeout_seconds=None):
+    def execute(self, sql, *, timeout_seconds=None, max_rows=None):
         """执行一条只读查询，耗时单位为毫秒。权限拒绝和超限不重试。"""
         limit = self.timeout_seconds if timeout_seconds is None else min(self.timeout_seconds, timeout_seconds)
-        if limit <= 0:
+        if limit <= 0 or (timeout_seconds is not None and not math.isfinite(timeout_seconds)):
             raise TimeoutError("请求总时间预算已耗尽")
+        if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
+            raise ValueError("行数限制须为正整数")
+        row_limit = min(self.max_rows, max_rows or self.max_rows)
         started = monotonic()
         if len(sql) > 12000 or not re.match(r"\s*(select|with)\b", sql, re.I):
             raise QueryDenied("仅支持单条只读查询")
@@ -95,8 +99,12 @@ class SQLiteResource:
             try:
                 result = db.execute(sql)
                 self.executions += 1
-                rows = result.fetchmany(self.max_rows + 1)
+                rows = result.fetchmany(row_limit + 1)
             except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", None) in (
+                    sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED
+                ):
+                    raise QueryTimeout("SQL 执行超时") from None
                 # 未知表也在授权清单之外。SQLite 可能在授权回调前就报表不存在。
                 if (str(exc).startswith("no such table:") or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH
                         or "authorized" in str(exc) or isinstance(exc, sqlite3.ProgrammingError)):
@@ -104,6 +112,10 @@ class SQLiteResource:
                 if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
                     raise QueryError(str(exc)) from None
                 raise ValueError("SQL 被拒绝、超时或超出资源限制") from None
-            if len(rows) > self.max_rows:
-                raise ValueError(f"结果超过 {self.max_rows} 行，请缩小查询范围")
-            return QueryResult(tuple(c[0] for c in result.description), tuple(rows), (monotonic() - started) * 1000)
+            # 短查询可能没有触发进度回调，仍要检查锁等待和取数耗时。
+            finished = monotonic()
+            if finished >= deadline:
+                raise QueryTimeout("SQL 执行超时")
+            if len(rows) > row_limit:
+                raise ValueError(f"结果超过 {row_limit} 行，请缩小查询范围")
+            return QueryResult(tuple(c[0] for c in result.description), tuple(rows), (finished - started) * 1000)

@@ -1,4 +1,5 @@
 """将探针运行状态与候选 SQL 的复查结论分开。"""
+from contextlib import nullcontext
 from dataclasses import dataclass
 import sqlite3
 
@@ -16,19 +17,31 @@ class ReviewDecision:
 
 
 class VerifyAction:
-    def run(self, request, sql, result, state, policy, item_id, *, context=None, clock=None):
+    def run(self, request, sql, result, state, policy, item_id, *, span=None, context=None, clock=None):
         """输入已执行的候选及缓存结果。只有合成反例可以触发业务修订。"""
-        risk = score(sql)
-        start = probe.applicable_month(request, result)
-        if not start:
-            return ActionOutput("success", ReviewDecision("not_applicable", risk))
-        # 在扣减批次探针资格前先确认总时间预算未耗尽，避免浪费配额。
-        if context is not None:
-            context.stage_timeout(context.sql_timeout, now=clock() if clock else None)
-        if not policy.claim(item_id, risk.value):
-            return ActionOutput("success", ReviewDecision("skipped", risk))
+        def trace(stage):
+            return span(stage, agent="VerifierAgent") if span else nullcontext({})
+
+        with trace("risk.score") as event:
+            risk = score(sql)
+            event.update(risk=risk.value, tags=risk.tags)
+        with trace("policy.decide") as event:
+            start, reason = probe.applicability(request, result)
+            event.update(strategy=policy.strategy, eligible=bool(start), triggered=False)
+            if not start:
+                event["reason"] = reason
+                return ActionOutput("success", ReviewDecision("not_applicable", risk))
+            # 在扣减批次探针资格前先确认总时间预算未耗尽，避免浪费配额。
+            if context is not None:
+                context.stage_timeout(context.sql_timeout, now=clock() if clock else None)
+            triggered, reason = policy.decide(item_id, risk.value)
+            event.update(triggered=triggered, reason=reason)
+            if not triggered:
+                return ActionOutput("success", ReviewDecision("skipped", risk))
         try:
-            code = probe.check(sql, start, state, context=context, clock=clock)
+            code = probe.check(sql, start, state, span=span, context=context, clock=clock)
+        except TimeoutError:
+            raise
         except (sqlite3.Error, ValueError, OverflowError):
             return ActionOutput("failed", ReviewDecision("error", risk), error_code="PROBE_ERROR")
         if code in ("pass", "not_applicable"):

@@ -44,8 +44,15 @@ class ClarifyAction:
             state.stop_reason = result.error_code
             raise ValueError(result.message)
         from ..agents.verifier import VerifierAgent
-        data, state.monthly_source = VerifierAgent.select_monthly(candidate, result.data)
-        table = agent.renderer.run(data)
+        with span("monthly.verify", agent="VerifierAgent") as event:
+            data, state.monthly_source = VerifierAgent.select_monthly(candidate, result.data)
+            event.update(monthly_source=state.monthly_source, approved=state.monthly_source == "model",
+                         reason="UNAVAILABLE" if candidate is None else
+                         "MATCH" if state.monthly_source == "model" else "MISMATCH")
+        with span("render", agent="RenderAction"):
+            agent.context.budget.check(clock() if clock else None)
+            table = agent.renderer.run(data)
+            agent.context.budget.check(clock() if clock else None)
         if self.unit == "经营汇总":
             return table + "\n" + self.summary(data.rows)
         if self.unit == "月度":

@@ -1,134 +1,173 @@
-"""全链路脱敏追踪。按单调时钟记录父子 Span，支持增量导出与外层释放。"""
+"""用单调时钟记录父子 Span，根结束后一次性发布冻结的追踪快照。"""
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-import json
-from pathlib import Path
-from time import perf_counter
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import logging
+from threading import RLock
+from time import monotonic
 from uuid import uuid4
 
-# 仅允许公开的运行元数据落盘，严禁记录 API Key、原始问题、完整 SQL、结果行或未清洗异常。
-ALLOWED_FIELDS = frozenset({
-    "conv_id",
-    "request_id",
-    "trace_id",
-    "span_id",
-    "parent_span_id",
-    "stage",
-    "agent",
-    "source",
-    "provider",
-    "model_version",
-    "prompt_version",
-    "attempt",
-    "candidate_id",
-    "status",
-    "ok",
-    "error_code",
-    "elapsed_ms",
-    "cache_hit",
-    "input_tokens",
-    "output_tokens",
-    "max_attempts",
-    "sql_timeout",
-    "max_rows",
-    "strategy",
-    "risk_threshold",
-    "verdict",
-    "risk",
-    "tags",
-    "tool_name",
-    "main_calls",
-    "replans",
-    "tool_calls",
-    "llm_calls",
-    "sql_calls",
-    "probe_calls",
-    "cache_hits",
-    "stop_reason",
-})
+from .exporter import CompletedTrace, JsonlExporter
+from .records import ALLOWED_FIELDS, SCHEMA_VERSION, SpanRecord, sanitize_span
+from .status import normalize_status
+from .summary import build_summary
+
+_LOG = logging.getLogger(__name__)
+
+
+def _ms(seconds):
+    return round(max(0, seconds) * 1000, 3)
+
+
+def _self_ms(start, end, intervals):
+    # 仅扣直接子阶段的区间并集，重叠和嵌套不会重复扣减。
+    cursor, covered = start, 0
+    for left, right in sorted(intervals):
+        covered += max(0, min(end, right) - max(cursor, left))
+        cursor = max(cursor, right)
+    return _ms(end - start - covered)
+
+
+@dataclass
+class _Frame:
+    identity: dict
+    origin: float
+    utc: datetime
+    deadline: float | None
+    budget_start: float
+    records: list
+    children: list = field(default_factory=list)
+
+    def timing(self, start, end):
+        # UTC 由同一根时间锚点换算，避免校时影响持续时间。
+        def timestamp(seconds):
+            return (self.utc + timedelta(seconds=seconds-self.origin)).isoformat().replace("+00:00", "Z")
+
+        def remaining(at):
+            return None if self.deadline is None else _ms(self.deadline - at)
+
+        return dict(started_at=timestamp(start), ended_at=timestamp(end),
+                    start_offset_ms=_ms(start - self.origin), end_offset_ms=_ms(end - self.origin),
+                    elapsed_ms=_ms(end - start), self_ms=_self_ms(start, end, self.children),
+                    budget_total_ms=remaining(self.budget_start),
+                    budget_remaining_before_ms=remaining(start), budget_remaining_after_ms=remaining(end))
 
 
 class Tracer:
-    """只记录脱敏运行元数据。每次顶层请求创建独立根 Span，跨轮通过 conv_id 关联。"""
+    """每个根请求独立收集，跨轮通过 conv_id 关联。失败时按完整链路限制留存。"""
 
-    def __init__(self, source="mock", *, clock=None):
+    def __init__(self, source="mock", *, clock=None, max_pending=1000):
+        if type(max_pending) is not int or max_pending <= 0:
+            raise ValueError("max_pending 必须为正整数")
         self.source = source
-        self.clock = clock or perf_counter
-        self.spans = []
+        self.clock = clock or monotonic
+        self.max_pending = max_pending
         self._parent = ContextVar("parent", default=None)
-        self._offsets = {}
-        self._base = 0
+        self._completed = deque()
+        self._lock = RLock()
 
     @property
-    def active(self) -> bool:
-        """当前上下文中是否已存在外层父 Span。"""
+    def active(self):
+        """当前上下文是否存在父阶段。"""
         return self._parent.get() is not None
 
+    @property
+    def records(self):
+        """按结束顺序返回已完成链路中的冻结记录。"""
+        with self._lock:
+            return tuple(record for trace in self._completed for record in trace.records)
+
+    @property
+    def spans(self):
+        """兼容既有字典读取，修改返回值不会污染导出。"""
+        return [r.to_dict() for r in self.records]
+
+    @property
+    def summaries(self):
+        """每条完成链路的独立汇总副本。"""
+        with self._lock:
+            return [deepcopy(trace.summary) for trace in self._completed]
+
     @contextmanager
-    def span(
-        self,
-        request_id,
-        stage,
-        *,
-        source=None,
-        conv_id=None,
-        agent=None,
-        provider=None,
-        model_version=None,
-        prompt_version=None,
-        **extra,
-    ):
-        """返回可补充状态的脱敏事件；异常时仅保存错误分类，不写原始异常消息。"""
+    def span(self, request_id, stage, *, source=None, conv_id=None, agent=None, provider=None,
+             model_version=None, prompt_version=None, budget=None, started_at=None, ended_at=None,
+             **extra):
+        """返回可补充事件。排队阶段可回填单调秒起止，业务异常原样抛出。"""
         parent = self._parent.get()
-        resolved_source = source or provider or self.source
-        resolved_provider = provider or resolved_source
-        event = dict(
-            conv_id=conv_id if conv_id is not None else (parent.get("conv_id") if parent else None),
-            request_id=request_id,
-            source=resolved_source,
-            provider=resolved_provider,
-            stage=stage,
-            agent=agent,
-            model_version=model_version,
-            prompt_version=prompt_version,
-            trace_id=parent["trace_id"] if parent else uuid4().hex,
-            parent_span_id=parent["span_id"] if parent else None,
-            span_id=uuid4().hex,
-            status="success",
-        )
-        for key, value in extra.items():
-            if key in ALLOWED_FIELDS:
-                event[key] = value
-        token = self._parent.set(event)
-        start = self.clock()
+        now = self.clock()
+        start = now if started_at is None else started_at
+        source = source or provider or self.source
+        identity = dict(schema_version=SCHEMA_VERSION, request_id=request_id, stage=stage,
+                        trace_id=parent.identity["trace_id"] if parent else uuid4().hex,
+                        parent_span_id=parent.identity["span_id"] if parent else None, span_id=uuid4().hex,
+                        conv_id=parent.identity["conv_id"] if parent and conv_id is None else conv_id,
+                        root_request_id=extra.get("root_request_id", parent.identity["root_request_id"]
+                                                  if parent else request_id),
+                        parent_request_id=extra.get("parent_request_id"))
+        origin = parent.origin if parent else start
+        utc = parent.utc if parent else datetime.now(timezone.utc) - timedelta(seconds=now - start)
+        deadline = sanitize_span(extra).get("deadline", parent.deadline if parent else None)
+        frame = _Frame(identity, origin, utc, budget.deadline if budget else deadline,
+                       budget.started_at if budget else (parent.budget_start if parent else origin),
+                       parent.records if parent else [])
+        event = dict(status="success", agent=agent, source=source, provider=provider or source,
+                     model_version=model_version, prompt_version=prompt_version)
+        event.update(extra)
+        event.update(identity)
+        token = self._parent.set(frame)
+        error = None
         try:
             yield event
         except BaseException as exc:
-            if event.get("status", "success") == "success":
-                event["status"] = "failed"
-            event.setdefault("error_code", type(exc).__name__)
+            error = exc
             raise
         finally:
             self._parent.reset(token)
-            event["ok"] = event.get("status") == "success"
-            event["elapsed_ms"] = round(max(0.0, (self.clock() - start) * 1000), 3)
-            sanitized = {k: v for k, v in event.items() if k in ALLOWED_FIELDS}
-            self.spans.append(sanitized)
+            end = max(start, self.clock() if ended_at is None else ended_at)
+            event.update(identity)
+            normalize_status(event, error)
+            event.update(frame.timing(start, end))
+            frame.records.append(SpanRecord.from_event(event))
+            if parent:
+                parent.children.append((start, end))
+            else:
+                summary = build_summary([r.to_dict() for r in frame.records])
+                with self._lock:
+                    self._completed.append(CompletedTrace(tuple(frame.records), summary))
+
+    def _write(self, path, *, release):
+        with self._lock:
+            written = 0
+            try:
+                exporter = JsonlExporter(path)
+                for trace in self._completed:
+                    exporter.export(trace)
+                    exporter.flush()
+                    written += 1
+                return True
+            except Exception:
+                if release:
+                    for _ in range(written):
+                        self._completed.popleft()
+                count = sum(len(t.records) for t in self._completed)
+                dropped = 0
+                while count > self.max_pending:
+                    count -= len(self._completed.popleft().records)
+                    dropped += 1
+                _LOG.warning("追踪导出失败，保留 %d 条记录待重试，淘汰 %d 条链路", count, dropped)
+                return False
 
     def export(self, path):
-        """按文件增量追加 JSONL，重复导出跳过已写入的 Span。"""
-        path = Path(path).resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        start = max(0, self._offsets.get(path, 0) - self._base)
-        with path.open("a", encoding="utf8") as f:
-            for event in self.spans[start:]:
-                clean = {k: v for k, v in event.items() if k in ALLOWED_FIELDS}
-                print(json.dumps(clean, ensure_ascii=False), file=f)
-        self._offsets[path] = self._base + len(self.spans)
+        """增量写入已完成链路，失败保留有界批次并返回 False。"""
+        return self._write(path, release=False)
 
     def release(self, path=None):
-        """由外层请求统一导出并释放内存中的 Span，保持后续增量导出不重不漏。"""
-        if path is not None:
-            self.export(path)
-        self._base += len(self.spans)
-        self.spans.clear()
+        """有路径时先导出，成功后释放。无路径直接释放完成链路，不影响活动请求。"""
+        with self._lock:
+            if path is not None and not self._write(path, release=True):
+                return False
+            self._completed.clear()
+            return True

@@ -15,4 +15,4 @@ if __name__ == "__main__":
         print(f"source=mock request_id={DEMO.request_id} executions={session.resource.executions}")
         print(answer)
     finally:
-        session.tracer.export(DB.parents[1] / "reports/demo-trace.jsonl")
+        session.tracer.release(DB.parents[1] / "reports/demo-trace.jsonl")

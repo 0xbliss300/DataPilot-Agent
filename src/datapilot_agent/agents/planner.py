@@ -6,6 +6,11 @@ from time import monotonic
 from uuid import uuid4
 
 from ..core.agent import Agent
+from ..llm.errors import ModelServiceError
+from ..core.budget import TimeBudget
+from ..core.config import ModelConfig
+from ..core.context import AgentContext
+from ..core.middleware import stage_budget, extract_usage
 
 FIELDS = {
     "net": ("净销售额", "SUM(o.paid_cents-COALESCE(t.r,0))"),
@@ -25,37 +30,36 @@ def month(i):
     return f"{i//12:04d}-{i%12+1:02d}"
 
 
-def _stage_timeout(deadline, cap, clock):
-    if deadline is None:
-        return cap
-    remaining = deadline - clock()
-    if remaining <= 0:
-        raise TimeoutError("请求总时间预算已耗尽")
-    return min(cap, remaining)
+def complete(client, messages, context, clock, event, *, tools, client_prompt):
+    """主模型与重规划共用调用保护。旧版客户端不接收 timeout 时仍检查返回时刻。"""
+    def validate():
+        if (getattr(client, "provider", "openai") != context.provider
+                or getattr(client, "model", "unknown") != context.model_version
+                or getattr(client, "prompt_version", client_prompt) != client_prompt):
+            event["error_code"] = "MODEL_MISMATCH"
+            raise RuntimeError("MODEL_MISMATCH")
 
-
-def _complete_no_tools(client, messages, *, timeout=None):
+    event["executed"] = False
+    validate()
     try:
-        param = inspect.signature(client.complete).parameters.get("timeout")
+        params = inspect.signature(client.complete).parameters.values()
     except (TypeError, ValueError):
-        param = None
-    if timeout is not None and param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    ):
-        return client.complete(messages, tools=False, timeout=timeout)
-    return client.complete(messages, tools=False)
-
-
-def _extract_usage(client) -> tuple[int | None, int | None]:
-    usage = getattr(client, "last_usage", None)
-    if isinstance(usage, tuple) and len(usage) == 2:
-        in_tok, out_tok = usage
-        return (
-            in_tok if type(in_tok) is int else None,
-            out_tok if type(out_tok) is int else None,
-        )
-    return None, None
+        params = ()
+    kwargs = {"tools": tools}
+    with stage_budget(context, context.llm_timeout, clock) as timeout:
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD or
+               (p.name == "timeout" and p.kind != inspect.Parameter.POSITIONAL_ONLY) for p in params):
+            kwargs["timeout"] = timeout
+        try:
+            event.update(stage_timeout=timeout, executed=True)
+            return client.complete(messages, **kwargs)
+        except ModelServiceError as exc:
+            event["error_code"] = exc.code
+            raise
+        finally:
+            event["input_tokens"], event["output_tokens"] = extract_usage(client)
+            event["model_verified"] = getattr(client, "model_verified", False)
+            validate()
 
 
 class PlannerAgent(Agent):
@@ -73,45 +77,50 @@ class PlannerAgent(Agent):
         llm_timeout=60.0,
         clock=None,
         prompt_version="planner-v1",
+        context=None,
+        client_prompt=None,
     ):
         self.client, self.tool, self.emit, self.results = client, tool, emit, results
         self.replans = 0
         self.tracer = tracer or getattr(getattr(tool, "session", None), "tracer", None)
-        self.conv_id = conv_id or getattr(getattr(tool, "session", None), "conv_id", None)
-        self.request_id = request_id or uuid4().hex
-        self.deadline = deadline if deadline is not None else getattr(tool, "deadline", None)
-        self.llm_timeout = llm_timeout
-        self.clock = clock or getattr(getattr(tool, "session", None), "clock", None) or monotonic
-        self.prompt_version = prompt_version
+        session = getattr(tool, "session", None)
+        self.clock = clock or getattr(session, "clock", None) or monotonic
+        self.client_prompt = client_prompt or getattr(client, "prompt_version", "main-v1")
+        if context is None:
+            model = ModelConfig(getattr(client, "provider", "openai"), getattr(client, "model", "unknown"),
+                                prompt_version, llm_timeout)
+            context = AgentContext(
+                conv_id or getattr(session, "conv_id", None) or uuid4().hex,
+                request_id or uuid4().hex, model=model, agent_name="planner",
+                budget=TimeBudget.create(deadline=deadline if deadline is not None else getattr(tool, "deadline", None),
+                                         now=self.clock()),
+            )
+        self.context = context
 
     def _span(self, stage, **extra):
         if not self.tracer:
             return nullcontext({})
-        provider = getattr(self.client, "provider", "openai")
-        return self.tracer.span(
-            self.request_id,
-            stage,
-            source=provider,
-            conv_id=self.conv_id,
-            agent="PlannerAgent",
-            provider=provider,
-            model_version=getattr(self.client, "model", None),
-            prompt_version=self.prompt_version,
-            **extra,
-        )
+        return self.tracer.span(self.context.request_id, stage, **self.context.trace_fields(),
+                                agent="PlannerAgent", budget=self.context.budget, **extra)
 
     def receive(self, plan):
         """接收主模型选择的指标顺序，保留成功步骤，失败时仅调整未完成任务。"""
         with self._span("planner.run") as span_event:
-            if set(plan) != {"start", "end", "steps"}:
-                raise RuntimeError("计划字段不完整")
-            start, end = month_index(plan["start"]), month_index(plan["end"])
-            steps = plan["steps"]
-            if (not 0 <= end-start < 24 or not isinstance(steps, list) or not 1 <= len(steps) <= 4
-                    or any(not isinstance(s, str) or s not in FIELDS for s in steps)
-                    or len(set(steps)) != len(steps)):
-                raise RuntimeError("请指定至多 24 个连续月份和不重复的指标。")
-            months = [month(i) for i in range(start, end+1)]
+            with self._span("planner.validate") as check:
+                try:
+                    if set(plan) != {"start", "end", "steps"}:
+                        raise RuntimeError("计划字段不完整")
+                    start, end = month_index(plan["start"]), month_index(plan["end"])
+                    steps = plan["steps"]
+                    if (not 0 <= end-start < 24 or not isinstance(steps, list) or not 1 <= len(steps) <= 4
+                            or any(not isinstance(s, str) or s not in FIELDS for s in steps)
+                            or len(set(steps)) != len(steps)):
+                        raise RuntimeError("请指定至多 24 个连续月份和不重复的指标。")
+                    months = [month(i) for i in range(start, end+1)]
+                except RuntimeError:
+                    check.update(approved=False, error_code="INVALID_PLAN")
+                    raise
+                check["approved"] = True
             self.emit("PlannerAgent", f"{months[0]} 至 {months[-1]} · " +
                       " → ".join(FIELDS[s][0] for s in steps) + " → 核对与汇总")
             values = {}
@@ -125,17 +134,22 @@ class PlannerAgent(Agent):
                 values[key] = data
                 self.emit("VerifierAgent", f"{FIELDS[key][0]} · {len(data)} 个月，月份和数值格式通过")
             if {"net", "paid", "refunds"} <= values.keys():
-                if any(values["net"][m] != values["paid"][m]-values["refunds"][m] for m in months):
-                    raise RuntimeError("实付减退款与净销售额不一致，已停止汇总。")
+                with self._span("planner.check", metric="net") as check:
+                    if any(values["net"][m] != values["paid"][m]-values["refunds"][m] for m in months):
+                        check.update(approved=False, error_code="METRIC_MISMATCH")
+                        raise RuntimeError("实付减退款与净销售额不一致，已停止汇总。")
+                    check["approved"] = True
                 self.emit("VerifierAgent", "逐月核对通过：实付减退款等于净销售额")
             self.emit("PlannerAgent", "计划完成，按已查询数据汇总")
             span_event["replans"] = self.replans
-            return self.summary(values, months)
+            reply = self.summary(values, months)
+            self.context.budget.check(self.clock())
+            return reply
 
     def query(self, key, months, alternate=False):
         if len(self.results) >= 8:
             raise RuntimeError("已达八次计划查询上限，未完成的指标无法确认。")
-        _stage_timeout(self.deadline, self.llm_timeout, self.clock)
+        self.context.budget.check(self.clock())
         label, expr = FIELDS[key]
         dates = ",".join(f"'{m}'" for m in months)
         group = "substr(o.day,1,7)"
@@ -147,48 +161,56 @@ class PlannerAgent(Agent):
              f"依次输出 {group}、{expr}，每月一行。")
         result = self.send(self.tool, q)
         self.results.append(result)
+        self.context.budget.check(self.clock())
         if result["reason"] == "TIMEOUT":
             raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
         if result["reason"] not in ("SUCCESS", "BUDGET_EXHAUSTED", "REPEATED_ERROR", "QUERY_LIMIT"):
             raise RuntimeError(result["reply"] or "工具拒绝，停止计划")
-        rows = (result["table"] or {}).get("rows", [])
-        if (len(rows) != len(months) or any(len(r) != 2 or r[0] not in months or
-                not re.fullmatch(r"-?[0-9]+", r[1] or "") for r in rows)):
-            return None
-        values = {m: int(v) for m, v in rows}
-        return values if len(values) == len(months) else None
+        with self._span("planner.check", metric=key) as check:
+            rows = (result["table"] or {}).get("rows", [])
+            valid = (len(rows) == len(months) and all(len(r) == 2 and r[0] in months and
+                     re.fullmatch(r"-?[0-9]+", r[1] or "") for r in rows))
+            values = {m: int(v) for m, v in rows} if valid else {}
+            if len(values) != len(months):
+                reason = "INVALID_ROWS" if result["reason"] == "SUCCESS" else result["reason"]
+                check.update(status="failed", approved=False, error_code=reason)
+                return None
+            check["approved"] = True
+            return values
 
     def replan(self, key, months):
         if self.replans >= 2:
             return None
-        timeout = _stage_timeout(self.deadline, self.llm_timeout, self.clock)
-        self.replans += 1
+        self.context.budget.check(self.clock())
         reason = self.results[-1]["reason"]
         if reason == "SUCCESS":
             reason = "列数、数值或月份覆盖不符"
         self.emit("Replanning", f"{reason} · 保留已完成步骤，请主模型调整{FIELDS[key][0]}查询")
-        with self._span("planner.replan", input_tokens=None, output_tokens=None) as gen:
+        with self._span("planner.replan", input_tokens=None, output_tokens=None, executed=False,
+                        metric=key, reason="INVALID_ROWS" if self.results[-1]["reason"] == "SUCCESS"
+                        else self.results[-1]["reason"]) as gen:
+            self.context.budget.check(self.clock())
             try:
-                msg, _ = _complete_no_tools(
+                msg, _ = complete(
                     self.client,
                     [dict(role="user", content=(
                         f"{months[0]} 至 {months[-1]} 按月统计{FIELDS[key][0]}失败，原因为{reason}。"
                         "请选择新策略，仅返回英文单词 RANGE（改用起止日期）或 SPLIT（分成两段）。"))],
-                    timeout=timeout,
+                    self.context, self.clock, gen, tools=False, client_prompt=self.client_prompt,
                 )
             finally:
-                in_tok, out_tok = _extract_usage(self.client)
-                gen["input_tokens"] = in_tok
-                gen["output_tokens"] = out_tok
-        strategy = msg["content"].strip().upper()
+                self.replans += int(gen["executed"])
+            strategy = msg["content"].strip().upper()
+            if strategy not in ("RANGE", "SPLIT"):
+                gen["error_code"] = "INVALID_STRATEGY"
+                raise RuntimeError("主模型未返回有效的重新规划策略。")
+            gen["replan_strategy"] = strategy
         if strategy == "SPLIT" and len(months) > 1:
             self.emit("PlannerAgent", "新计划 · 拆分为两个时间段，再合并结果")
             mid = len(months)//2
             left = self.query(key, months[:mid], True)
             right = self.query(key, months[mid:], True)
             return left | right if left and right else None
-        if strategy not in ("RANGE", "SPLIT"):
-            raise RuntimeError("主模型未返回有效的重新规划策略。")
         self.emit("PlannerAgent", "新计划 · 使用左闭右开的日期区间")
         return self.query(key, months, True)
 

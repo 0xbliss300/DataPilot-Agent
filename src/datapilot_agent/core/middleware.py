@@ -1,6 +1,9 @@
 """生命周期中间件：追踪、预算、契约、动作权限预检与异常分类。"""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from time import monotonic
 import re
+
+import httpx
 
 from ..resource.base import QueryDenied
 from ..resource.schema import SchemaResource
@@ -27,6 +30,35 @@ def _strip_literals_and_comments(sql: str) -> str:
     return STRING_OR_COMMENT.sub(" ", sql)
 
 
+@contextmanager
+def stage_budget(context, cap, clock=None):
+    """以秒为单位限制单次调用，兼容不支持传入超时或仅限制网络空闲时间的客户端。"""
+    now = clock or monotonic
+    start = now()
+    timeout = context.stage_timeout(cap, now=start)
+    try:
+        yield timeout
+    except httpx.TimeoutException:
+        raise TimeoutError("模型调用超时") from None
+    finally:
+        if now() >= start + timeout:
+            raise TimeoutError("阶段调用超时") from None
+
+
+def extract_usage(client) -> tuple[int | None, int | None]:
+    """按输入、输出顺序取本次模型用量，未返回的计数保留为空。"""
+    usage = getattr(client, "last_usage", None)
+    if isinstance(usage, dict):
+        usage = usage.get("input_tokens"), usage.get("output_tokens")
+    if not isinstance(usage, tuple) or len(usage) != 2:
+        return None, None
+    in_tok, out_tok = usage
+    return (
+        in_tok if type(in_tok) is int and in_tok >= 0 else None,
+        out_tok if type(out_tok) is int and out_tok >= 0 else None,
+    )
+
+
 class AgentMiddleware:
     def around(self, context, stage, **meta):
         return nullcontext()
@@ -47,22 +79,33 @@ class AgentMiddleware:
         return None
 
 
+@contextmanager
+def request_span(tracer, request_id, budget, *, queue_timeout=False, queue_detail=True, **meta):
+    """以入队时刻为根起点。拿到锁后才知道会话编号，回填实际等待区间。"""
+    end = budget.queue_ended_at
+    times = dict(started_at=budget.started_at)
+    if end is not None:
+        times["queue_ms"] = round((end - budget.started_at) * 1000, 3)
+    with tracer.span(request_id, "request", budget=budget, **times, **meta) as root:
+        if end is not None and queue_detail:
+            with tracer.span(request_id, "queue.wait", agent="Web", ended_at=end,
+                             budget=budget, **times, **{k: v for k, v in meta.items() if k != "agent"}) as wait:
+                if queue_timeout:
+                    wait.update(status="failed", error_code="TIMEOUT")
+                    root.update(status="failed", error_code="TIMEOUT", stop_reason="TIMEOUT",
+                                llm_calls=0, main_calls=0, sql_calls=0, probe_calls=0, cache_hits=0, tool_calls=0)
+        yield root
+
+
 class TracingMiddleware(AgentMiddleware):
     def __init__(self, tracer):
         self.tracer = tracer
 
     def around(self, context, stage, **meta):
-        return self.tracer.span(
-            context.request_id,
-            stage,
-            source=context.source,
-            conv_id=context.conv_id,
-            provider=context.provider,
-            model_version=meta.pop("model_version", context.model_version),
-            prompt_version=meta.pop("prompt_version", context.prompt_version),
-            agent=meta.pop("agent", None),
-            **meta,
-        )
+        fields = {**meta, **context.trace_fields()}
+        if stage == "request":
+            return request_span(self.tracer, context.request_id, context.budget, **fields)
+        return self.tracer.span(context.request_id, stage, budget=context.budget, **fields)
 
     def on_error(self, context, stage, exc):
         if isinstance(exc, TimeoutError):
@@ -87,8 +130,13 @@ class BudgetGuardMiddleware(AgentMiddleware):
         context.stage_timeout(context.llm_timeout, now=self._now())
 
     def before_action(self, context, action, payload):
-        if action in ("sql", "verify"):
-            context.stage_timeout(context.sql_timeout, now=self._now())
+        context.budget.check(self._now())
+
+    def after_action(self, context, action, output):
+        context.budget.check(self._now())
+
+    def after(self, context, response):
+        context.budget.check(self._now())
 
     def on_error(self, context, stage, exc):
         if isinstance(exc, TimeoutError):
@@ -113,6 +161,8 @@ class ContractGuardMiddleware(AgentMiddleware):
             raise ValueError("Invalid generation response")
 
     def on_error(self, context, stage, exc):
+        if isinstance(exc, RuntimeError) and str(exc) == "MODEL_MISMATCH":
+            return "MODEL_MISMATCH"
         if isinstance(exc, ValueError):
             text = str(exc)
             if text in ("INVALID_INPUT", "TRUNCATED"):

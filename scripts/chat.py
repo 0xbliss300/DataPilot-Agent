@@ -4,26 +4,27 @@ import sys
 import httpx
 
 from init_demo_db import DB, initialize
-from datapilot_agent.llm.chat import ChatClient
-from datapilot_agent.qa import ChatSession
-from datapilot_agent.verification.policy import Policy
+from datapilot_agent.qa import ChatSession, online_settings
 from datapilot_agent.resource.sqlite_db import SQLiteResource
 
 
 def main():
     parser = argparse.ArgumentParser(description="对本地订单与退款演示库提问")
     parser.add_argument("question", nargs="?")
-    parser.add_argument("--strategy", choices=("F", "H", "I"), default="F", help="执行修复、随机复查或风险复查")
+    parser.add_argument("--strategy", choices=("F", "H", "I"), help="执行修复、随机复查或风险复查")
+    parser.add_argument("--request-timeout", type=float, help="整轮请求上限（秒）")
     args = parser.parse_args()
     try:
-        client = ChatClient.from_env(DB.parents[1] / ".env")
+        client, config = online_settings(DB.parents[1], strategy=args.strategy, request_timeout=args.request_timeout)
     except httpx.InvalidURL:
         parser.error("BASE_URL 格式有误")
     except ValueError as exc:
         parser.error(str(exc))
     if not DB.exists():
         initialize(DB)
-    session = ChatSession(client, SQLiteResource(DB), policy=Policy(args.strategy))
+    limits = config.execution
+    db = SQLiteResource(DB, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
+    session = ChatSession(client, db, config=config)
     print(session.settings(), file=sys.stderr)
     if args.question is None:
         print(f"{client.provider} / {client.model} · 输入 /reset 开启新会话，exit 退出")
@@ -39,10 +40,10 @@ def main():
             try:
                 print(session.ask(question))
             finally:
-                session.tracer.export(DB.parents[1] / "reports/chat-trace.jsonl")
+                session.tracer.release(DB.parents[1] / "reports/chat-trace.jsonl")
         except (EOFError, KeyboardInterrupt):
             return 0
-        except (RuntimeError, ValueError) as exc:
+        except (RuntimeError, ValueError, TimeoutError) as exc:
             print(f"查询失败，{exc}", file=sys.stderr)
             if args.question is not None:
                 return 1

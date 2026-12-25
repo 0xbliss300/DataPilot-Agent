@@ -1,34 +1,18 @@
 """同步编排。每个请求只有一个生成预算，失败、超时与澄清均在这里统一终止。"""
 from contextlib import contextmanager, ExitStack
 from dataclasses import replace
+from inspect import getattr_static
 from time import monotonic
 
 from .message import AgentMessage, AgentReviewInfo
-from .middleware import TracingMiddleware
+from .middleware import TracingMiddleware, stage_budget, extract_usage
 from .state import RunState
 from ..action.base import ActionOutput
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
 from ..resource.base import QueryDenied
+from ..llm.errors import ModelServiceError
 from ..verification.policy import Policy
-
-
-def _extract_usage(client) -> tuple[int | None, int | None]:
-    usage = getattr(client, "last_usage", None)
-    if isinstance(usage, tuple) and len(usage) == 2:
-        in_tok, out_tok = usage
-        return (
-            in_tok if type(in_tok) is int else None,
-            out_tok if type(out_tok) is int else None,
-        )
-    if isinstance(usage, dict):
-        in_tok = usage.get("input_tokens")
-        out_tok = usage.get("output_tokens")
-        return (
-            in_tok if type(in_tok) is int else None,
-            out_tok if type(out_tok) is int else None,
-        )
-    return None, None
 
 
 class AgentTeam:
@@ -36,9 +20,26 @@ class AgentTeam:
         self.agent = analyst
         self.context = analyst.context
         self.emit = None
-        self.policy = Policy()
+        self.policy = Policy(config=self.context.verification)
         self.item_id = None
         self.clock = clock or monotonic
+
+    def _check_budget(self):
+        self.context.budget.check(self.clock())
+
+    def _check_bindings(self):
+        """在实际使用前核对模型与策略，兼容不声明版本的旧回放客户端。"""
+        ctx, client = self.context, self.agent.client
+        for key, expected in (("provider", ctx.provider), ("model", ctx.model_version),
+                              ("prompt_version", ctx.prompt_version)):
+            # 避免触发旧客户端 __getattr__ 动态生成不存在的身份属性。
+            if getattr_static(client, key, None) is not None and getattr(client, key) != expected:
+                raise ValueError("INVALID_INPUT")
+        cfg = ctx.verification
+        if ((self.policy.strategy, self.policy.threshold, self.policy.ratio)
+                != (cfg.strategy, cfg.risk_threshold, cfg.probe_budget_ratio)
+                or (cfg.seed is not None and self.policy.config.seed != cfg.seed)):
+            raise ValueError("复查策略与上下文不一致")
 
     def _is_nested(self) -> bool:
         return any(
@@ -55,14 +56,19 @@ class AgentTeam:
             return "TIMEOUT"
         if isinstance(exc, QueryDenied):
             return "DENIED"
-        return type(exc).__name__
+        if isinstance(exc, ModelServiceError):
+            return exc.code
+        return "RUNTIME_ERROR" if isinstance(exc, RuntimeError) else "INTERNAL_ERROR"
 
     def _run_action(self, action_name: str, payload, runner):
         for guard in self.agent.middleware:
             guard.before_action(self.context, action_name, payload)
+        self._check_budget()
         output = runner()
+        self._check_budget()
         for guard in self.agent.middleware:
             guard.after_action(self.context, action_name, output)
+        self._check_budget()
         return output
 
     @contextmanager
@@ -83,7 +89,8 @@ class AgentTeam:
                 code = self._classify_error(stage, exc)
                 if event.get("status", "success") == "success":
                     event["status"] = "denied" if code == "DENIED" else "failed"
-                event["error_code"] = code
+                if not event.get("error_code") or code == "TIMEOUT":
+                    event["error_code"] = code
                 raise
 
     def run(self, request):
@@ -102,6 +109,8 @@ class AgentTeam:
                 risk_threshold=ctx.risk_threshold,
             )
             try:
+                self._check_budget()
+                self._check_bindings()
                 if request.attempt != 1 or not request.question.strip():
                     raise ValueError("请输入有效的首轮问题")
                 history.append(AgentMessage("user", request.question))
@@ -116,6 +125,7 @@ class AgentTeam:
                     if self.emit:
                         self.emit("ClarifierAgent", {"DENIED": "权限拒绝", "UNSUPPORTED": "缺少数据",
                                   "CLARIFY": "等待补充条件", "MONTHLY": "确认两个月份和统计口径"}.get(code, "检查查询范围"))
+                    self._check_budget()
                     if code == "DENIED":
                         self.state.stage = "DENIED"
                         self.state.stop_reason = code
@@ -140,10 +150,13 @@ class AgentTeam:
                             candidate = None
                             try:
                                 candidate = self._generate(replace(request, question=action.prompt()), raw=True)
+                            except TimeoutError:
+                                raise
                             except (ValueError, RuntimeError):
                                 # 授权、超时、资源限制及协议校验失败均不得绕过。
                                 if self.state.stop_reason not in ("REPEATED_ERROR", "BUDGET_EXHAUSTED"):
                                     raise
+                            self._check_budget()
                             if self.emit:
                                 self.emit("VerifierAgent", "核对月份、列数及每项金额与订单数")
                             reply = AgentMessage(
@@ -155,13 +168,16 @@ class AgentTeam:
                                           else "候选不可用或与核对结果不符，采用固定查询兜底")
                     else:
                         reply = self._generate(replace(request, question=question))
+                    self._check_budget()
                     memory.confirm(ctx.conv_id, question)
                     self.state.stage = "DONE"
                     self.state.stop_reason = "SUCCESS"
                 history.append(reply)
                 return reply
             except Exception as exc:
-                code = self.state.stop_reason or self._classify_error(self.state.stage, exc)
+                code = self._classify_error(self.state.stage, exc)
+                if code not in ("TIMEOUT", "DENIED"):
+                    code = self.state.stop_reason or code
                 self.state.stop_reason = code
                 self.state.stage = "DENIED" if code == "DENIED" else "FAILED"
                 root["status"] = "denied" if code == "DENIED" else "failed"
@@ -169,6 +185,11 @@ class AgentTeam:
                 raise
             finally:
                 root.update(
+                    run_stage=self.state.stage,
+                    warning=bool(self.state.decision and self.state.decision.verdict == "error"),
+                    revised_unverified=bool(self.state.stop_reason == "SUCCESS" and self.state.decision
+                                            and self.state.decision.verdict == "revise"),
+                    monthly_source=self.state.monthly_source,
                     probe_calls=self.state.probe_calls,
                     llm_calls=self.state.llm_calls,
                     sql_calls=self.state.sql_executions,
@@ -180,28 +201,34 @@ class AgentTeam:
     def _generate(self, request, *, raw=False):
         agent, state = self.agent, self.state
         while True:
+            self._check_budget()
             state.attempt = request.attempt
             state.candidate_id = f"{self.context.request_id}#a{request.attempt}"
             state.stage = "GENERATE"
             with self.span("attempt", agent="AgentTeam") as attempt:
+                if request.feedback:
+                    attempt.update(previous_candidate_id=f"{self.context.request_id}#a{request.attempt - 1}",
+                                   revision_reason=request.feedback["code"])
                 for guard in agent.middleware:
                     guard.before(self.context, request)
-                llm_timeout = self.context.stage_timeout(self.context.llm_timeout, now=self.clock())
                 with self.span(
                     "llm.generate",
                     agent="SQLAnalystAgent",
-                    input_tokens=None,
+                    input_tokens=None, executed=False,
                     output_tokens=None,
                 ) as gen:
                     if self.emit:
                         self.emit("SQLAnalystAgent", f"{self.context.model_version} · 第 {request.attempt} 次生成 SQL")
-                    state.llm_calls += 1
-                    try:
-                        response = agent.thinking(request, timeout=llm_timeout)
-                    finally:
-                        in_tok, out_tok = _extract_usage(agent.client)
-                        gen["input_tokens"] = in_tok
-                        gen["output_tokens"] = out_tok
+                    self._check_bindings()
+                    with stage_budget(self.context, self.context.llm_timeout, self.clock) as timeout:
+                        gen.update(stage_timeout=timeout, executed=True)
+                        state.llm_calls += 1
+                        try:
+                            response = agent.thinking(request, timeout=timeout)
+                        finally:
+                            gen["model_verified"] = getattr(agent.client, "model_verified", False) is True
+                            gen["input_tokens"], gen["output_tokens"] = extract_usage(agent.client)
+                    self._check_bindings()
                     for guard in agent.middleware:
                         guard.after(self.context, response)
 
@@ -222,17 +249,22 @@ class AgentTeam:
 
                 if output.status == "success":
                     with self.span("review", agent="SQLAnalystAgent") as check:
+                        self._check_budget()
                         review = agent.review(output.data)
+                        self._check_budget()
                         if not review.approved:
                             check.update(status="failed", error_code=review.code)
                     hint = "请检查查询"
                     if review.approved and raw:
                         return output.data
-                    if review.approved and self.policy.strategy != "F":
+                    if review.approved and self.policy.strategy == "F":
+                        VerifierAgent.skipped(self.span, "F", "DISABLED")
+                    elif review.approved:
                         state.stage = "VERIFY"
                         # 复用已判错候选的结论，避免缓存命中后把同一错误当作修复成功或重复扣减 Policy 配额。
                         fresh = state.decision is None
                         if fresh:
+                            self._check_bindings()
                             state.decision = self._run_action(
                                 "verify",
                                 response.sql,
@@ -251,6 +283,9 @@ class AgentTeam:
                         decision = state.decision
                         state.risk_tags = decision.risk.tags
                         repeated = (response.sql.strip(), decision.code) in state.seen_failures
+                        if not fresh:
+                            reason = "ALREADY_VERIFIED" if repeated else "REVISED_UNVERIFIED"
+                            VerifierAgent.skipped(self.span, self.policy.strategy, reason)
                         if decision.verdict == "revise" and (fresh or repeated):
                             review = AgentReviewInfo(False, decision.code)
                             hint = decision.hint
@@ -271,6 +306,7 @@ class AgentTeam:
                     raise QueryDenied(output.message) if output.status == "denied" else ValueError(output.message)
 
                 # 只有可修复错误才能进入下一轮。由 AgentTeam 统一决定修订和重复错误终止。
+                self._check_budget()
                 key = response.sql.strip(), review.code
                 attempt["error_code"] = review.code
                 if key in state.seen_failures:
