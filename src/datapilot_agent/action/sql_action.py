@@ -47,7 +47,7 @@ class SQLAction:
                 # 实际访问资源前取阶段上限与总剩余时间的较小值，超时立即中断。
                 cap = min(context.sql_timeout, getattr(self.resource, "timeout_seconds", context.sql_timeout))
                 with stage_budget(context, cap, clock) as timeout:
-                    event.update(stage_timeout=timeout, executed=True)
+                    event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
                     if state:
                         state.sql_executions += 1
                     result = self._execute(sql, timeout_seconds=timeout, max_rows=max_rows)

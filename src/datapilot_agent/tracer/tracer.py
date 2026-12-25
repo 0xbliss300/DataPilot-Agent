@@ -10,7 +10,7 @@ from threading import RLock
 from time import monotonic
 from uuid import uuid4
 
-from .exporter import CompletedTrace, JsonlExporter
+from .exporter import CompletedTrace, JsonlExporter, TraceExporter
 from .records import ALLOWED_FIELDS, SCHEMA_VERSION, SpanRecord, sanitize_span
 from .status import normalize_status
 from .summary import build_summary
@@ -59,12 +59,13 @@ class _Frame:
 class Tracer:
     """每个根请求独立收集，跨轮通过 conv_id 关联。失败时按完整链路限制留存。"""
 
-    def __init__(self, source="mock", *, clock=None, max_pending=1000):
+    def __init__(self, source="mock", *, clock=None, max_pending=1000, exporter: TraceExporter | None = None):
         if type(max_pending) is not int or max_pending <= 0:
             raise ValueError("max_pending 必须为正整数")
         self.source = source
         self.clock = clock or monotonic
         self.max_pending = max_pending
+        self.exporter = exporter
         self._parent = ContextVar("parent", default=None)
         self._completed = deque()
         self._lock = RLock()
@@ -128,6 +129,10 @@ class Tracer:
             self._parent.reset(token)
             end = max(start, self.clock() if ended_at is None else ended_at)
             event.update(identity)
+            if "stage_timeout" in event and "stage_timeout_ms" not in event:
+                timeout = event["stage_timeout"]
+                if type(timeout) in (int, float):
+                    event["stage_timeout_ms"] = _ms(timeout)
             normalize_status(event, error)
             event.update(frame.timing(start, end))
             frame.records.append(SpanRecord.from_event(event))
@@ -138,11 +143,16 @@ class Tracer:
                 with self._lock:
                     self._completed.append(CompletedTrace(tuple(frame.records), summary))
 
-    def _write(self, path, *, release):
+    def _resolve_exporter(self, target) -> TraceExporter:
+        if hasattr(target, "export") and hasattr(target, "flush"):
+            return target
+        return JsonlExporter(target)
+
+    def _write(self, target, *, release):
         with self._lock:
             written = 0
             try:
-                exporter = JsonlExporter(path)
+                exporter = self._resolve_exporter(target)
                 for trace in self._completed:
                     exporter.export(trace)
                     exporter.flush()
@@ -160,12 +170,15 @@ class Tracer:
                 _LOG.warning("追踪导出失败，保留 %d 条记录待重试，淘汰 %d 条链路", count, dropped)
                 return False
 
-    def export(self, path):
+    def export(self, path=None):
         """增量写入已完成链路，失败保留有界批次并返回 False。"""
-        return self._write(path, release=False)
+        target = self.exporter if path is None else path
+        if target is None:
+            raise ValueError("未指定导出路径或 TraceExporter")
+        return self._write(target, release=False)
 
     def release(self, path=None):
-        """有路径时先导出，成功后释放。无路径直接释放完成链路，不影响活动请求。"""
+        """有路径或 exporter 时先导出，成功后释放。无参数直接释放完成链路，不影响活动请求。"""
         with self._lock:
             if path is not None and not self._write(path, release=True):
                 return False

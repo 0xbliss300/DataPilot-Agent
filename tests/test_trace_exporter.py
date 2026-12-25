@@ -77,3 +77,54 @@ class ExportTest(unittest.TestCase):
         for path in (self.path, summary_path(self.path)):
             rows = path.read_text(encoding="utf8").splitlines()
             self.assertEqual(len({json.loads(row)["trace_id"] for row in rows}), 16)
+
+    def test_custom_exporter_injection_and_retry(self):
+        class MemoryExporter:
+            def __init__(self, fail_times=0):
+                self.fail_times = fail_times
+                self.exported = []
+                self.flushed = 0
+
+            def export(self, trace):
+                if self.fail_times > 0:
+                    self.fail_times -= 1
+                    raise RuntimeError("boom")
+                self.exported.append(trace)
+
+            def flush(self):
+                self.flushed += 1
+
+        exporter = MemoryExporter(fail_times=1)
+        tracer = Tracer(max_pending=2, exporter=exporter)
+        with tracer.span("r1", "request"):
+            pass
+        # 默认 exporter 失败时保留链路等待重试
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(tracer.export())
+        self.assertEqual(len(tracer.spans), 1)
+        # 重试成功
+        self.assertTrue(tracer.export())
+        self.assertEqual(len(exporter.exported), 1)
+        self.assertEqual(exporter.flushed, 1)
+        # 无参 release() 保持仅释放内存语义，不再次调用 exporter
+        self.assertTrue(tracer.release())
+        self.assertEqual(len(exporter.exported), 1)
+        self.assertEqual(tracer.spans, [])
+
+        # 显式传入自定义 exporter 时，导出成功后释放
+        with tracer.span("r2", "request"):
+            pass
+        self.assertTrue(tracer.release(exporter))
+        self.assertEqual(len(exporter.exported), 2)
+        self.assertEqual(exporter.flushed, 2)
+        self.assertEqual(tracer.spans, [])
+
+        # 失败超过 max_pending 时按链路淘汰
+        always_fail = MemoryExporter(fail_times=10)
+        bounded = Tracer(max_pending=2)
+        with self.assertLogs(level="WARNING"):
+            for i in range(4):
+                with bounded.span(f"req-{i}", "request"):
+                    pass
+                self.assertFalse(bounded.release(always_fail))
+        self.assertEqual(len(bounded.spans), 2)

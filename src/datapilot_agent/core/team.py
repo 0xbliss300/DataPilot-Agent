@@ -221,7 +221,7 @@ class AgentTeam:
                         self.emit("SQLAnalystAgent", f"{self.context.model_version} · 第 {request.attempt} 次生成 SQL")
                     self._check_bindings()
                     with stage_budget(self.context, self.context.llm_timeout, self.clock) as timeout:
-                        gen.update(stage_timeout=timeout, executed=True)
+                        gen.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
                         state.llm_calls += 1
                         try:
                             response = agent.thinking(request, timeout=timeout)

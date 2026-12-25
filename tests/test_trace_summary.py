@@ -49,3 +49,14 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(result["retry_count"], 1)
         for key in ("revision_triggered", "verification_triggered", "revised_unverified", "warning"):
             self.assertTrue(result[key])
+
+    def test_sql_error_retry_sets_revision_triggered(self):
+        result = sample(
+            dict(stage="sql.execute", attempt=1, status="failed", error_code="UNKNOWN_COLUMN"),
+            dict(stage="attempt", status="retry", error_code="UNKNOWN_COLUMN"),
+            dict(stage="llm.generate", attempt=2, input_tokens=5, output_tokens=3),
+            dict(stage="sql.execute", attempt=2, status="success"),
+        )
+        self.assertEqual(result["retry_count"], 1)
+        self.assertTrue(result["revision_triggered"])
+        self.assertEqual(result["counterexample_count"], 0)

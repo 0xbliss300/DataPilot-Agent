@@ -18,7 +18,9 @@ class VerifierAgent:
                 outcome.update(status=output.status, verdict=decision.verdict,
                                completed=decision.verdict in ("pass", "revise"),
                                counterexample=decision.verdict == "revise",
-                               rule=decision.code or "NET_SALES", error_code=output.error_code)
+                               risk=decision.risk.value, tags=decision.risk.tags,
+                               rule=decision.code or "NET_SALES",
+                               error_code=output.error_code or (decision.code or None))
             return decision
 
     @staticmethod

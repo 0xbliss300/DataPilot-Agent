@@ -27,7 +27,9 @@ class VerifyAction:
             event.update(risk=risk.value, tags=risk.tags)
         with trace("policy.decide") as event:
             start, reason = probe.applicability(request, result)
-            event.update(strategy=policy.strategy, eligible=bool(start), triggered=False)
+            event.update(strategy=policy.strategy, eligible=bool(start), triggered=False,
+                         selected=False, risk_threshold=policy.threshold,
+                         probe_budget_ratio=policy.ratio, seed=policy.config.seed)
             if not start:
                 event["reason"] = reason
                 return ActionOutput("success", ReviewDecision("not_applicable", risk))
@@ -35,7 +37,7 @@ class VerifyAction:
             if context is not None:
                 context.stage_timeout(context.sql_timeout, now=clock() if clock else None)
             triggered, reason = policy.decide(item_id, risk.value)
-            event.update(triggered=triggered, reason=reason)
+            event.update(triggered=triggered, selected=triggered, reason=reason)
             if not triggered:
                 return ActionOutput("success", ReviewDecision("skipped", risk))
         try:

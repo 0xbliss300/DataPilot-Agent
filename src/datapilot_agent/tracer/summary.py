@@ -133,7 +133,7 @@ def build_summary(spans: list[dict]) -> TraceSummary:
         verification_error_count=verdicts.count("error"), verification_skipped_count=verdicts.count("skipped"),
         verification_pass_count=verdicts.count("pass"),
         verification_not_applicable_count=verdicts.count("not_applicable"),
-        counterexample_count=counterexamples, revision_triggered="revise" in verdicts,
+        counterexample_count=counterexamples, revision_triggered=bool(retries > 0 or "revise" in verdicts),
         revised_unverified="REVISED_UNVERIFIED" in warnings, warning_codes=sorted(warnings),
         warning=bool(warnings) or any(r.get("warning") is True for r in spans),
     )

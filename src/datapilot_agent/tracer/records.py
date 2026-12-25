@@ -1,29 +1,25 @@
 """版本化追踪快照。导入旧日志与实时写入共用同一字段、类型及取值边界。"""
 from dataclasses import dataclass
+from enum import StrEnum
 import re
 
-from .status import CATEGORIES, STATUSES, STOP_REASONS, VERDICTS
+from .status import CATEGORIES, STATUSES, STOP_REASONS, SkipReason, TraceStage, VERDICTS
 
 SCHEMA_VERSION = "2"
-_BOOL = set("""ok cache_hit model_verified read_only executed triggered eligible completed
+_BOOL = set("""ok cache_hit model_verified read_only executed triggered eligible completed selected
               counterexample warning revised_unverified approved""".split())
 _COUNT = set("""attempt input_tokens output_tokens max_attempts max_rows main_calls replans tool_calls
                llm_calls sql_calls probe_calls cache_hits snapshot_index seed""".split())
-_NUM = set("""deadline llm_timeout sql_timeout stage_timeout elapsed_ms self_ms start_offset_ms
+_NUM = set("""deadline llm_timeout sql_timeout stage_timeout stage_timeout_ms elapsed_ms self_ms start_offset_ms
               end_offset_ms budget_total_ms budget_remaining_before_ms budget_remaining_after_ms
               queue_ms""".split())
 _RATIO = {"risk", "risk_threshold", "probe_budget_ratio"}
 _LABEL = set("""conv_id request_id root_request_id parent_request_id candidate_id previous_candidate_id
                 snapshot_id permission_version model_version prompt_version
                 trace_id span_id parent_span_id""".split())
-_REASON = STOP_REASONS | set("""DISABLED NOT_APPLICABLE ALREADY_VERIFIED REVISED_UNVERIFIED
-    NOT_SELECTED QUOTA_USED SELECTED SAMPLED NOT_SAMPLED BELOW_THRESHOLD THRESHOLD_MET MATCH
-    MISMATCH UNAVAILABLE STRATEGY_F EMPTY_RESULT UNSUPPORTED_METRIC UNSUPPORTED_SHAPE UNSUPPORTED_SCHEMA ALREADY_REVIEWED""".split())
+_REASON = STOP_REASONS | frozenset(item.value for item in SkipReason)
 _ENUM = {
-    "stage": set("""request queue.wait main.generate planner.run planner.validate planner.check
-                  planner.replan tool.query_sales tool.compare_months sql.request resolve monthly
-                  monthly.verify attempt llm.generate sql.execute sql.cache verify review render
-                  risk.score policy.decide probe.build probe.execute verify.decision unknown""".split()),
+    "stage": set(item.value for item in TraceStage),
     "agent": set("""Web MainAgent PlannerAgent AgentTeam SalesTool ClarifierAgent ClarifyAction
                   SQLAnalystAgent SQLAction VerifierAgent RenderAction""".split()),
     "agent_name": {"main", "planner", "sql_analyst"},
@@ -33,7 +29,7 @@ _ENUM = {
     "schema_version": {SCHEMA_VERSION}, "status": STATUSES, "verdict": VERDICTS,
     "error_category": set(CATEGORIES.values()), "error_code": STOP_REASONS,
     "stop_reason": STOP_REASONS, "revision_reason": STOP_REASONS, "reason": _REASON,
-    "dialect": {"sqlite"}, "strategy": {"F", "H", "I"},
+    "dialect": {"sqlite"}, "strategy": {"F", "H", "I"}, "snapshot": {"A", "B"},
     "run_stage": set("RECEIVED RESOLVE GENERATE EXECUTE VERIFY RENDER WAIT_USER FAILED DONE DENIED".split()),
     "monthly_source": {"model", "fallback"}, "metric": {"net", "paid", "refunds", "orders"},
     "rule": {"NET_SALES", "DUPLICATED_ORDER_AMOUNT", "NET_SALES_MISMATCH"},
@@ -52,6 +48,8 @@ def sanitize_span(row):
     for key, v in row.items():
         if type(key) is not str or key not in ALLOWED_FIELDS:
             continue
+        if isinstance(v, StrEnum):
+            v = v.value
         if v is None:
             if key not in {"stage", "status", "schema_version", "trace_id", "span_id"}:
                 out[key] = None
@@ -62,7 +60,8 @@ def sanitize_span(row):
         elif (key in _NUM or key in _RATIO) and type(v) in (float, int) and 0 <= v <= (1 if key in _RATIO else 1e18):
             out[key] = v
         elif key in _LIST and type(v) in (tuple, list):
-            out[key] = list(dict.fromkeys(x for x in v[:34] if type(x) is str and x in _LIST[key]))
+            items = (x.value if isinstance(x, StrEnum) else x for x in v[:34])
+            out[key] = list(dict.fromkeys(x for x in items if type(x) is str and x in _LIST[key]))
         elif type(v) is str:
             if key in _ENUM and v in _ENUM[key]:
                 out[key] = v
@@ -89,6 +88,77 @@ class SpanRecord:
     elapsed_ms: float
     self_ms: float
     fields: tuple
+
+    def _field(self, key: str):
+        return next((v for k, v in self.fields if k == key), None)
+
+    @property
+    def conv_id(self):
+        return self._field("conv_id")
+
+    @property
+    def request_id(self):
+        return self._field("request_id")
+
+    @property
+    def root_request_id(self):
+        return self._field("root_request_id")
+
+    @property
+    def parent_request_id(self):
+        return self._field("parent_request_id")
+
+    @property
+    def agent(self):
+        return self._field("agent")
+
+    @property
+    def started_at(self):
+        return self._field("started_at")
+
+    @property
+    def ended_at(self):
+        return self._field("ended_at")
+
+    @property
+    def start_offset_ms(self):
+        return self._field("start_offset_ms")
+
+    @property
+    def end_offset_ms(self):
+        return self._field("end_offset_ms")
+
+    @property
+    def provider(self):
+        return self._field("provider")
+
+    @property
+    def model_version(self):
+        return self._field("model_version")
+
+    @property
+    def prompt_version(self):
+        return self._field("prompt_version")
+
+    @property
+    def model_verified(self):
+        return self._field("model_verified")
+
+    @property
+    def input_tokens(self):
+        return self._field("input_tokens")
+
+    @property
+    def output_tokens(self):
+        return self._field("output_tokens")
+
+    @property
+    def error_code(self):
+        return self._field("error_code")
+
+    @property
+    def error_category(self):
+        return self._field("error_category")
 
     @classmethod
     def from_event(cls, event):

@@ -326,14 +326,16 @@ python -X utf8 scripts/web_chat.py
 ```bash
 conda activate datapilot-agent
 python -X utf8 scripts/trace.py list --limit 5
+python -X utf8 scripts/trace.py list --conv-id <conv_id> --limit 10 --format text
 python -X utf8 scripts/trace.py show --last
+python -X utf8 scripts/trace.py show --last --format text
 python -X utf8 scripts/trace.py show --trace-id <trace_id>
-python -X utf8 scripts/trace.py stats
-python -X utf8 scripts/trace.py errors
+python -X utf8 scripts/trace.py stats --format text
+python -X utf8 scripts/trace.py errors --format text
 python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl
 ```
 
-默认合并 `reports/` 下的 `chat-trace.jsonl`、`web-trace.jsonl` 和 `demo-trace.jsonl`。重复使用 `--file` 可选择多个文件。每条完成的链路在同目录的 `*-summary.jsonl` 中另存一行汇总。命令从原始阶段记录重新计算，按 `(trace_id, span_id)` 去重，跳过坏行、缺根、多根、断链和环。请使用项目生成的脱敏日志，避免在自定义标识中放入个人信息。
+默认合并 `reports/` 下的 `chat-trace.jsonl`、`web-trace.jsonl` 和 `demo-trace.jsonl`，默认输出 JSON（适合脚本处理）；加 `--format text` 可切换为适合终端排查的表格、树形调用链与验证报告（支持放在子命令前后）。`list --conv-id <conv_id>` 可筛选同一会话下的所有链路。重复使用 `--file` 可选择多个文件。每条完成的链路在同目录的 `*-summary.jsonl` 中另存一行汇总。命令从原始阶段记录重新计算，按 `(trace_id, span_id)` 去重，跳过坏行、缺根、多根、断链和环。请使用项目生成的脱敏日志，避免在自定义标识中放入个人信息。
 
 先从 `list` 复制编号替换 `<trace_id>`，用 `show` 查看终态、模型版本、风险标签和候选修订关系。根耗时 `end_to_end_ms` 包含排队。阶段耗时包含子阶段，`self_ms` 扣除直接子阶段覆盖的时间。按请求统计各类耗时的总量、均值和最近秩 P50、P95，`samples` 给出有效样本数。离线 Mock 的耗时不能代表真实模型服务。
 

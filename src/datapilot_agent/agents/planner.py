@@ -51,7 +51,7 @@ def complete(client, messages, context, clock, event, *, tools, client_prompt):
                (p.name == "timeout" and p.kind != inspect.Parameter.POSITIONAL_ONLY) for p in params):
             kwargs["timeout"] = timeout
         try:
-            event.update(stage_timeout=timeout, executed=True)
+            event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
             return client.complete(messages, **kwargs)
         except ModelServiceError as exc:
             event["error_code"] = exc.code

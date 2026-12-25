@@ -72,9 +72,11 @@ def check(sql, start, state, *, span=None, context=None, clock=None):
             db.max_rows = min(context.max_rows, db.max_rows)
         cm = stage_budget(context, context.sql_timeout, clock) if context is not None else nullcontext()
         trace = span("probe.execute", agent="VerifierAgent", snapshot_index=index,
-                     executed=False) if span else nullcontext({})
+                     snapshot="A" if index == 1 else "B", executed=False) if span else nullcontext({})
         with trace as event, cm as timeout:
-            event.update(stage_timeout=timeout, executed=True)
+            event.update(stage_timeout=timeout,
+                         stage_timeout_ms=None if timeout is None else round(timeout * 1000, 3),
+                         executed=True)
             state.probe_calls += 1
             rows = (db.execute(sql) if timeout is None else db.execute(sql, timeout_seconds=timeout)).rows
         if len(rows) != 1 or (rows[0][0] is not None and type(rows[0][0]) is not int):
