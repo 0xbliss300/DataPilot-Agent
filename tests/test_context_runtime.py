@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 import httpx
 
+from datapilot_agent.action.base import ActionOutput
+from datapilot_agent.action.results import RenderResult
 from datapilot_agent.action.render_action import RenderAction
 from datapilot_agent.llm.chat import ChatClient
 from datapilot_agent.llm.main_client import MainClient
@@ -104,9 +106,9 @@ class RuntimeTest(SessionCase):
             clock = FakeClock()
             resource = SpyResource(self.db, on_execute=lambda *_: clock.advance(stage == "sql"))
             session = ChatSession(ScriptedClient("SELECT 1"), resource, request_timeout=1, clock=clock)
-            def render(data):
+            def render(context, payload):
                 clock.advance(1)
-                return "late"
+                return ActionOutput.success(RenderResult("late"))
             with patch.object(RenderAction, "run", side_effect=render) as renderer:
                 with self.assertRaises(TimeoutError):
                     session.ask("订单数")

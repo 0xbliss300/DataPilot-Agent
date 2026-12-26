@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 
-from datapilot_agent.action.clarify_action import ClarifyAction
+from datapilot_agent.action.results import ClarifyResult
 from datapilot_agent.action.render_action import RenderAction
 from datapilot_agent.action.sql_action import SQLAction
 from datapilot_agent.agents.main_agent import MainAgent
@@ -259,7 +259,7 @@ class TestOnionOrderAndActionHooks(SessionCase):
             ],
         )
 
-    def test_clarify_action_fallback_sql_goes_through_pipeline_guards(self):
+    def test_monthly_fallback_sql_goes_through_pipeline_guards(self):
         action_events = []
 
         class ActionSpy(AgentMiddleware):
@@ -286,16 +286,22 @@ class TestOnionOrderAndActionHooks(SessionCase):
 
         state = RunState()
         agent.team.state = state
-        clarify = ClarifyAction("2025-04", "2025-03", "百分比")
-        with agent.team.span("monthly", agent="ClarifyAction"):
-            reply = clarify.run(agent, state, agent.team.span, None)
+        agent.team._bind_actions()
+        plan = ClarifyResult("2025-04", "2025-03", "百分比")
+        with agent.team.span("monthly", agent="AgentTeam"):
+            reply = agent.team.compare_monthly(plan, None)
         self.assertIn("2025-04", reply)
         self.assertIn("2025-03", reply)
-        self.assertEqual(len(action_events), 2)
+        self.assertEqual(len(action_events), 6)
         self.assertEqual(action_events[0][0], "before_action")
         self.assertEqual(action_events[0][1], "sql")
-        self.assertIn("FROM orders", action_events[0][2])
+        self.assertIn("FROM orders", action_events[0][2].sql)
         self.assertEqual(action_events[1], ("after_action", "sql"))
+
+        self.assertEqual([e[:2] for e in action_events[2:]], [
+            ("before_action", "monthly"), ("after_action", "monthly"),
+            ("before_action", "render"), ("after_action", "render"),
+        ])
 
         # 总预算耗尽时，双月兜底 SQL 同样被 BudgetGuardMiddleware 拦截，不触达数据库。
         clock = FakeClock(100.0)
@@ -318,8 +324,10 @@ class TestOnionOrderAndActionHooks(SessionCase):
         ).build()
         expired_state = RunState()
         expired_agent.team.state = expired_state
+        expired_agent.team.clock = clock
+        expired_agent.team._bind_actions()
         with self.assertRaises(TimeoutError):
-            clarify.run(expired_agent, expired_state, expired_agent.team.span, None, clock=clock)
+            expired_agent.team.compare_monthly(plan, None)
         self.assertEqual(spy_db.calls, 0)
 
     def test_main_agent_tools_guarded_by_middleware_pipeline_and_budget(self):

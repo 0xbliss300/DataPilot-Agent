@@ -1,4 +1,4 @@
-"""Data contracts aligned with DataPilot-RL contracts/v1."""
+"""SQL 生成接口的数据类。离线契约基线见本仓库 contracts/v1/。"""
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional

@@ -39,20 +39,43 @@ DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询�
 
 [ChatSession](src/datapilot_agent/qa.py) 为每个问题创建请求，由 `UserProxyAgent` 转交给 `SQLAnalystAgent`。[AgentTeam](src/datapilot_agent/core/team.py) 用独立的 `RunState` 记录本次请求的生成次数、查库次数、缓存命中和停止原因。
 
+团队每轮把五种动作注册到同一个 [ActionExecutor](src/datapilot_agent/action/executor.py)。执行器检查[输入类型](src/datapilot_agent/action/payloads.py)和[结果类型](src/datapilot_agent/action/results.py)，复用团队的权限、预算和追踪中间件。每个动作通过 `run(context, payload)` 返回 `ActionOutput`。模型生成与重试由团队调度。
+
 ![SQL 专家处理查询、执行校验和有限重试的流程](docs/query-flow.svg)
 
 | 阶段     | 组件                                                        | 处理方式                                                                                                                                                 |
 | -------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 明确问题 | [ClarifierAgent](src/datapilot_agent/agents/clarifier.py)    | 按规则识别越权请求、缺失的数据和需要补充的比较条件。会话记忆负责补全简短的月份追问。                                                                     |
+| 明确问题 | [ClarifyAction](src/datapilot_agent/action/clarify_action.py)    | 按规则识别越权请求、缺失的数据和需要补充的比较条件。按当前会话已确认的主题补全简短的月份追问。                                                                     |
 | 生成 SQL | [SQLAnalystAgent](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权表结构和业务口径交给模型。中间件检查请求编号、模型版本和生成状态，拦截空 SQL 和截断响应。                                                    |
 | 执行查询 | [SQLAction](src/datapilot_agent/action/sql_action.py)        | 先查缓存，再通过 [SQLiteResource](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询。数据库按表、列和函数授权，默认限时 2 秒，最多返回 100 行。 |
-| 返回结果 | [RenderAction](src/datapilot_agent/action/render_action.py)  | 普通查询通过检查后输出 Markdown 表格，空结果正常返回。指定的两月对比另有验证步骤。                                                                       |
+| 单月复查 | [VerifyAction](src/datapilot_agent/action/verify_action.py) | 启用复查时按策略选择候选，用合成数据检查净销售额口径。反例可触发修订，探针故障会随结果显示警告。 |
+| 两月核对 | [MonthlyAction](src/datapilot_agent/action/monthly_action.py) | 比对候选与参考结果并计算变化，金额使用整数分。 |
+| 返回结果 | [RenderAction](src/datapilot_agent/action/render_action.py)  | 将查询结果、比较摘要与警告一起输出，空结果正常返回。                                                                       |
+
+开发时，旧的 `run(context, sql)` 和 `run(result)` 分别改用 `SQLInput` 和 `RenderInput`。以下离线示例用一行模拟数据单独注册并执行渲染动作。
+
+```python
+from datapilot_agent.action.executor import ActionExecutor
+from datapilot_agent.action.payloads import RenderInput
+from datapilot_agent.action.render_action import RenderAction
+from datapilot_agent.action.results import QueryResult, RenderResult
+from datapilot_agent.core.context import AgentContext
+from datapilot_agent.core.middleware import MiddlewarePipeline
+
+context = AgentContext("demo", "request-1", "mock")
+result = QueryResult(("净销售额分",), ((13500,),), 0.0)
+executor = ActionExecutor(MiddlewarePipeline.with_defaults(()))
+renderer = RenderAction()
+executor.register(renderer, RenderInput, RenderResult)
+output = executor.execute(context, renderer, RenderInput(result))
+print(output.data.content if output.status == "success" else output.message)
+```
 
 **修复预算**包含首次生成。离线演示只生成一次，命令行和网页默认每个 SQL 子任务最多生成两次。遇到可修复的字段或语法错误时，模型会收到上次 SQL 和错误提示。相同 SQL 再次出现相同错误时停止重试。权限拒绝、超时和结果超限直接终止查询。
 
 ### 两月对比如何核对
 
-例如，先问“净销售额下降多少？”，再补充“2025年4月比3月，按百分比”。[月度查询](src/datapilot_agent/action/clarify_action.py) 先让模型生成 SQL，再执行固定口径的查询。[VerifierAgent](src/datapilot_agent/agents/verifier.py) 核对月份、列数和各项整数值。结果一致时采用模型结果，结果不一致或可修复错误耗尽预算时采用固定查询结果。程序根据核对后的数值计算变化。
+例如，先问“净销售额下降多少？”，再补充“2025年4月比3月，按百分比”。团队先让模型生成候选 SQL，再按固定口径查询参考值。两次查询都经过 `SQLAction`，相同 SQL 可命中同一请求的缓存。`MonthlyAction` 核对月份、列数和各项整数值。结果一致时采用模型结果，结果不一致或可修复错误耗尽预算时采用参考结果。权限拒绝和超时直接停止，缺失月份不补零。
 
 | 演示库指标 | 2025 年 3 月 | 2025 年 4 月 |
 | ---------- | -----------: | -----------: |
@@ -358,8 +381,9 @@ python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web
 python -X utf8 -m unittest tests.test_demo.DemoTest.test_two_sessions -v
 ```
 
-完整[测试集](tests/)还会检查异常响应拦截、重试次数和接口契约。其中 `test_contract` 需要同级目录 `../DataPilot-RL/contracts/v1/` 下的 JSON Schema 与样例文件。准备好文件后运行以下命令。
+完整[测试集](tests/)还会检查异常响应拦截、重试次数和接口契约。请求、响应、错误的 JSON Schema 和固定样例保存在本仓库的 [contracts/v1](contracts/v1/)，无需克隆 DataPilot-RL。这份离线基线来自 DataPilot-RL 提交 `7b2c243`，用于检查 Agent 数据类和 Mock 回放是否符合 v1 约定。线上服务兼容性需另行联调。
 
 ```bash
+python -X utf8 -m unittest tests.test_demo -v
 python -X utf8 -m unittest discover -s tests -v
 ```

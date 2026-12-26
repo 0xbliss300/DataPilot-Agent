@@ -43,8 +43,5 @@ class ConversableAgent(Agent):
             return self.client.generate(request, timeout=timeout)
         return self.client.generate(request)
 
-    def act(self, response, *, state=None, span=None, clock=None):
-        return self.action.run(self.context, response.sql, state=state, span=span, clock=clock)
-
     def review(self, output):
         return AgentReviewInfo(True)

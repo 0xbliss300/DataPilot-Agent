@@ -17,6 +17,14 @@ from datapilot_agent.resource.sqlite_db import SQLiteResource, initialize
 from datapilot_agent.tracer.tracer import Tracer
 
 
+# 固定协议样例独立于运行时代码，避免 Mock 和测试同时随字段变化。
+CONTRACTS = Path(__file__).resolve().parents[1] / "contracts" / "v1"
+
+
+def _read_contract(name):
+    return json.loads((CONTRACTS / f"{name}.json").read_text(encoding="utf8"))
+
+
 class DemoTest(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -54,15 +62,25 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(self.db.executions, 0)
 
     def test_contract(self):
-        root = Path(__file__).resolve().parents[2] / "DataPilot-RL/contracts/v1"
-        def read(name):
-            return json.loads((root / (name+".json")).read_text(encoding="utf8"))
         for name in ("request", "response", "error"):
-            jsonschema.validate(read(name), read(name+".schema"))
-        self.assertEqual(read("request"), asdict(DEMO))
-        self.assertEqual(read("response"), asdict(MockLLMClient().generate(DEMO)))
+            with self.subTest(name=name):
+                jsonschema.validate(_read_contract(name), _read_contract(f"{name}.schema"))
+        self.assertEqual(_read_contract("request"), asdict(DEMO))
+        self.assertEqual(_read_contract("response"), asdict(MockLLMClient().generate(DEMO)))
         with self.assertRaises(jsonschema.ValidationError):
-            jsonschema.validate(dict(read("request"), attempt=2), read("request.schema"))
+            jsonschema.validate(dict(_read_contract("request"), attempt=2), _read_contract("request.schema"))
+
+    def test_contract_retry_and_invalid_responses(self):
+        feedback = dict(previous_sql="SELECT missing", code="UNKNOWN_COLUMN", hint="请核对授权字段名")
+        retry = replace(DEMO, attempt=2, feedback=feedback)
+        jsonschema.validate(asdict(retry), _read_contract("request.schema"))
+        for name, payload in (
+            ("request", asdict(replace(DEMO, feedback=feedback))),
+            ("response", asdict(replace(MockLLMClient().generate(DEMO), finish_reason="length"))),
+            ("error", dict(request_id=DEMO.request_id, code="UNRECOGNIZED")),
+        ):
+            with self.subTest(name=name), self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(payload, _read_contract(f"{name}.schema"))
 
     def test_review_loop_and_budget(self):
         from datapilot_agent.core.message import AgentReviewInfo

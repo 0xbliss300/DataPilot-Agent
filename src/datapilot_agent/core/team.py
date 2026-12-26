@@ -6,7 +6,6 @@ from time import monotonic
 from .errors import BudgetExhaustedError
 from .message import AgentMessage, AgentReviewInfo
 from .middleware import (
-    ActionCall,
     BudgetGuardMiddleware,
     ContractGuardMiddleware,
     LoopGuardMiddleware,
@@ -17,6 +16,12 @@ from .middleware import (
 )
 from .state import RunState
 from ..action.base import ActionOutput
+from ..action.clarify_action import ClarifyAction
+from ..action.executor import ActionExecutor
+from ..action.monthly_action import MonthlyAction, monthly_prompt, reference_sql
+from ..action.payloads import ClarifyInput, MonthlyInput, RenderInput, SQLInput, VerifyInput
+from ..action.results import ClarifyResult, MonthlyResult, QueryResult, RenderResult, ReviewDecision
+from ..action.verify_action import VerifyAction
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
 from ..resource.base import QueryDenied
@@ -51,16 +56,67 @@ class AgentTeam:
     def _classify_error(self, stage: str, exc: BaseException) -> str:
         return self.pipeline.classify_error(self.context, stage, exc).code
 
-    def _run_action(self, action_name: str, payload, runner, *, on_denied=None):
-        state = getattr(self, "state", None)
-        call = ActionCall(
-            name=action_name,
-            payload=payload,
-            stage=state.stage if state else "",
-            attempt=state.attempt if state else 0,
-            candidate_id=state.candidate_id if state else "",
+    def _bind_actions(self):
+        """每轮重新绑定计数与时钟，保留会话传入的批次 Policy 和同轮缓存。"""
+        self.executor = ActionExecutor(self.pipeline)
+        self.sql = self.agent.action.bind(state=self.state, span=self.span, clock=self.clock)
+        self.verify = VerifyAction(self.state, self.policy, span=self.span, clock=self.clock)
+        self.clarify = ClarifyAction()
+        self.monthly = MonthlyAction()
+        self.executor.register(self.sql, SQLInput, QueryResult)
+        self.executor.register(self.verify, VerifyInput, ReviewDecision)
+        self.executor.register(self.clarify, ClarifyInput, ClarifyResult)
+        self.executor.register(self.monthly, MonthlyInput, MonthlyResult)
+        self.executor.register(self.agent.renderer, RenderInput, RenderResult)
+
+    def _run_action(self, action, payload, *, on_denied=None):
+        state = self.state
+        output = self.executor.execute(
+            self.context, action, payload, stage=state.stage, attempt=state.attempt,
+            candidate_id=state.candidate_id, on_denied=on_denied,
         )
-        return self.pipeline.run_action(self.context, call, runner, on_denied=on_denied)
+        # SQL 保留可修复反馈，澄清保留提前回复，探针故障保留带警告的评审结论。
+        if output.status == "denied" and action is not self.clarify and action is not self.sql:
+            raise QueryDenied(output.message)
+        if output.status == "failed" and action is not self.sql and not (
+                action is self.verify and output.data and output.data.verdict == "error"):
+            state.stop_reason = output.error_code
+            raise ValueError(output.message)
+        return output
+
+    def execute_sql(self, payload: SQLInput) -> ActionOutput[QueryResult]:
+        """候选和参考查询共享权限预检与观察者，返回单次执行结果。"""
+        def on_denied(exc):
+            # 权限预检拒绝也需通知页面，不进入底层资源或缓存。
+            output = ActionOutput.denied(str(exc))
+            if self.sql.observer:
+                self.sql.observer(payload.sql.strip(), output, False)
+            return output
+
+        return self._run_action(self.sql, payload, on_denied=on_denied)
+
+    def _render(self, payload):
+        self.state.stage = "RENDER"
+        with self.span("render", agent="RenderAction"):
+            return self._run_action(self.agent.renderer, payload).data.content
+
+    def compare_monthly(self, plan: ClarifyResult, candidate: QueryResult | None) -> str:
+        """用同一只读入口取得参考值，候选缺失时仍需核对。参考查询失败直接终止。"""
+        months = plan.target, plan.baseline, plan.unit
+        self.state.stage = "EXECUTE"
+        reference = self.execute_sql(SQLInput(reference_sql(*months), self.state.candidate_id, "reference"))
+        if reference.status != "success":
+            self.state.stop_reason = reference.error_code
+            raise QueryDenied(reference.message) if reference.status == "denied" else ValueError(reference.message)
+        self.state.stage = "VERIFY"
+        with self.span("monthly.verify", agent="VerifierAgent") as event:
+            payload = MonthlyInput(*months, candidate, reference.data)
+            result = self._run_action(self.monthly, payload).data
+            self.state.monthly_source = result.source
+            event.update(monthly_source=result.source, approved=result.source == "model",
+                         reason="UNAVAILABLE" if candidate is None else
+                         "MATCH" if result.source == "model" else "MISMATCH")
+        return self._render(RenderInput(result.result, unit=plan.unit, summary=result.summary))
 
     @contextmanager
     def span(self, stage, **meta):
@@ -82,6 +138,7 @@ class AgentTeam:
     def run(self, request):
         """接收一轮提问。重试只替换生成请求，不追加新的用户消息。"""
         self.state = RunState()
+        self._bind_actions()
         self.pipeline.reset()
         memory, ctx = self.agent.memory, self.context
         history = memory.history[ctx.conv_id]
@@ -104,62 +161,35 @@ class AgentTeam:
                 del history[:-39]
                 self.state.stage = "RESOLVE"
                 with self.span("resolve", agent="ClarifierAgent") as resolution:
-                    code, action = self._run_action(
-                        "clarify",
-                        request.question,
-                        lambda: ClarifierAgent().resolve(memory, request.question),
-                        on_denied=lambda exc: ("DENIED", str(exc)),
+                    outcome = ClarifierAgent.resolve(
+                        self._run_action, self.clarify, memory, ctx.conv_id, request.question,
                     )
+                    plan = outcome.data
+                    code = "MONTHLY" if plan and plan.intent == "monthly" else outcome.error_code
                     if self.emit:
                         self.emit("ClarifierAgent", {"DENIED": "权限拒绝", "UNSUPPORTED": "缺少数据",
                                   "CLARIFY": "等待补充条件", "MONTHLY": "确认两个月份和统计口径"}.get(code, "检查查询范围"))
                     self._check_budget()
-                    if code == "DENIED":
+                    if outcome.status == "denied":
                         self.state.stage = "DENIED"
                         self.state.stop_reason = code
-                        raise QueryDenied(action)
-                    if code in ("UNSUPPORTED", "CLARIFY"):
-                        self.state.stage = "WAIT_USER" if code == "CLARIFY" else "DONE"
-                        self.state.stop_reason = code
-                        resolution["status"] = root["status"] = (
-                            "unsupported" if code == "UNSUPPORTED" else "need_clarification")
-                        reply = AgentMessage("analyst", action)
+                        raise QueryDenied(outcome.message)
+                    if outcome.status in ("unsupported", "need_clarification"):
+                        self.state.stage = "WAIT_USER" if outcome.status == "need_clarification" else "DONE"
+                        self.state.stop_reason = "MISSING_TOPIC" if plan and plan.intent == "missing_topic" else code
+                        resolution["status"] = root["status"] = outcome.status.value
+                        reply = AgentMessage("analyst", outcome.message)
                         history.append(reply)
                         return reply
-                    question = memory.resolve(ctx.conv_id, request.question)
-                    if question is None:
-                        self.state.stage = "WAIT_USER"
-                        resolution["status"] = root["status"] = "need_clarification"
-                        self.state.stop_reason = "MISSING_TOPIC"
-                        reply = AgentMessage("analyst", "请补充年份和统计指标，例如 2025年4月净销售额。")
-                if question is not None:
-                    if code == "MONTHLY":
-                        with self.span("monthly", agent="ClarifyAction"):
-                            candidate = None
-                            try:
-                                candidate = self._generate(replace(request, question=action.prompt()), raw=True)
-                            except TimeoutError:
-                                raise
-                            except (ValueError, RuntimeError):
-                                # 授权、超时、资源限制及协议校验失败均不得绕过。
-                                if self.state.stop_reason not in ("REPEATED_ERROR", "BUDGET_EXHAUSTED"):
-                                    raise
-                            self._check_budget()
-                            if self.emit:
-                                self.emit("VerifierAgent", "核对月份、列数及每项金额与订单数")
-                            reply = AgentMessage(
-                                "analyst",
-                                action.run(self.agent, self.state, self.span, candidate, clock=self.clock),
-                            )
-                            if self.emit:
-                                self.emit("VerifierAgent", "核对通过，采用模型结果" if self.state.monthly_source == "model"
-                                          else "候选不可用或与核对结果不符，采用固定查询兜底")
-                    else:
-                        reply = self._generate(replace(request, question=question))
-                    self._check_budget()
-                    memory.confirm(ctx.conv_id, question)
-                    self.state.stage = "DONE"
-                    self.state.stop_reason = "SUCCESS"
+                question = plan.resolved_question
+                if plan.intent == "monthly":
+                    reply = self._monthly_reply(request, plan)
+                else:
+                    reply = self._generate(replace(request, question=question))
+                self._check_budget()
+                memory.confirm(ctx.conv_id, question)
+                self.state.stage = "DONE"
+                self.state.stop_reason = "SUCCESS"
                 history.append(reply)
                 return reply
             except Exception as exc:
@@ -186,6 +216,32 @@ class AgentTeam:
                 )
                 self.state.seen_failures.clear()
                 self.pipeline.reset()
+
+    def _monthly_reply(self, request, plan):
+        with self.span("monthly", agent="AgentTeam"):
+            candidate = None
+            try:
+                prompt = monthly_prompt(plan.target, plan.baseline, plan.unit)
+                candidate = self._generate(replace(request, question=prompt), raw=True)
+            except TimeoutError:
+                raise
+            except (ValueError, RuntimeError):
+                # 授权、超时、资源限制及协议校验失败均不得绕过。
+                if self.state.stop_reason not in ("REPEATED_ERROR", "BUDGET_EXHAUSTED"):
+                    raise
+                # 候选阶段的失败已记录，后续参考查询异常需保留自身原因。
+                self.state.stop_reason = ""
+            self._check_budget()
+            if self.emit:
+                self.emit("VerifierAgent", "核对月份、列数及每项金额与订单数")
+            reply = AgentMessage(
+                "analyst",
+                self.compare_monthly(plan, candidate),
+            )
+            if self.emit:
+                self.emit("VerifierAgent", "核对通过，采用模型结果" if self.state.monthly_source == "model"
+                          else "候选不可用或与核对结果不符，采用固定查询兜底")
+            return reply
 
     def _generate(self, request, *, raw=False):
         agent, state = self.agent, self.state
@@ -222,19 +278,7 @@ class AgentTeam:
 
                 state.stage = "EXECUTE"
 
-                def _on_sql_denied(exc):
-                    # 权限预检拒绝时不调用底层资源，同时保留观察者记录与 after_action 钩子。
-                    denied_output = ActionOutput("denied", error_code="DENIED", message=str(exc))
-                    if getattr(agent.action, "observer", None):
-                        agent.action.observer(response.sql.strip(), denied_output, False)
-                    return denied_output
-
-                output = self._run_action(
-                    "sql",
-                    response.sql,
-                    lambda: agent.act(response, state=state, span=self.span, clock=self.clock),
-                    on_denied=_on_sql_denied,
-                )
+                output = agent.act(response)
 
                 if output.status == "success":
                     with self.span("review", agent="SQLAnalystAgent") as check:
@@ -243,6 +287,7 @@ class AgentTeam:
                         self._check_budget()
                         if not review.approved:
                             check.update(status="failed", error_code=review.code)
+                    warnings = ()
                     hint = "请检查查询"
                     if review.approved and raw:
                         return output.data
@@ -254,21 +299,13 @@ class AgentTeam:
                         fresh = state.decision is None
                         if fresh:
                             self._check_bindings()
-                            state.decision = self._run_action(
-                                "verify",
-                                response.sql,
-                                lambda: VerifierAgent().review(
-                                    request,
-                                    response.sql,
-                                    output.data,
-                                    state,
-                                    self.policy,
-                                    self.item_id,
-                                    self.span,
-                                    context=self.context,
-                                    clock=self.clock,
-                                ),
+                            payload = VerifyInput(request, response.sql, output.data,
+                                                  state.candidate_id, self.item_id)
+                            verification = VerifierAgent.review(
+                                self._run_action, self.verify, payload, state, self.policy, self.span,
                             )
+                            state.decision = verification.data
+                            warnings = verification.warning_codes
                         decision = state.decision
                         state.risk_tags = decision.risk.tags
                         repeated = (
@@ -283,19 +320,15 @@ class AgentTeam:
                             review = AgentReviewInfo(False, decision.code)
                             hint = decision.hint
                     if review.approved:
-                        state.stage = "RENDER"
-                        with self.span("render", agent="RenderAction"):
-                            content = self._run_action("render", output.data, lambda: agent.renderer.run(output.data))
-                            if state.decision and state.decision.verdict == "error":
-                                content += "\n\n探针运行失败，未完成复查。"
-                            return AgentMessage("analyst", content, review)
+                        content = self._render(RenderInput(output.data, warnings=warnings))
+                        return AgentMessage("analyst", content, review)
                 elif output.retryable:
                     review = AgentReviewInfo(False, output.error_code)
                     hint = output.message
                 else:
                     state.stop_reason = output.error_code
                     state.stage = "DENIED" if output.status == "denied" else "FAILED"
-                    attempt.update(status=output.status, error_code=output.error_code)
+                    attempt.update(status=output.status.value, error_code=output.error_code)
                     raise QueryDenied(output.message) if output.status == "denied" else ValueError(output.message)
 
                 # 只有可修复错误才能进入下一轮。由 AgentTeam 与 LoopGuard 统一决定修订和重复错误终止。

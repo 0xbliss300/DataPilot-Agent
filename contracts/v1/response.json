@@ -1,0 +1,7 @@
+{
+  "request_id": "demo-001",
+  "model_version": "mock",
+  "sql": "WITH r AS (\n    SELECT order_id, SUM(cents) AS total FROM refunds GROUP BY order_id\n)\nSELECT SUM(o.paid_cents - COALESCE(r.total, 0))\nFROM orders o LEFT JOIN r ON o.id = r.order_id\nWHERE o.day >= '2025-03-01' AND o.day < '2025-04-01'",
+  "finish_reason": "stop",
+  "source": "mock"
+}

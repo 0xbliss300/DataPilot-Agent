@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "code": {
+      "enum": [
+        "INVALID_INPUT",
+        "MODEL_UNAVAILABLE",
+        "GENERATION_TIMEOUT",
+        "TRUNCATED"
+      ]
+    }
+  },
+  "required": [
+    "request_id",
+    "code"
+  ],
+  "additionalProperties": false
+}

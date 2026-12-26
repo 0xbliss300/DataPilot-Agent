@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sql": {
+      "type": "string",
+      "minLength": 1
+    },
+    "finish_reason": {
+      "const": "stop"
+    },
+    "source": {
+      "enum": [
+        "mock",
+        "model"
+      ]
+    }
+  },
+  "required": [
+    "request_id",
+    "model_version",
+    "sql",
+    "finish_reason"
+  ],
+  "additionalProperties": false
+}

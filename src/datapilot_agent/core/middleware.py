@@ -16,6 +16,7 @@ from .errors import (
     classify_error,
 )
 from .sql_precheck import is_denied_question, precheck_sql
+from ..action.payloads import ClarifyInput, SQLInput, VerifyInput
 from ..resource.base import QueryDenied
 from ..resource.schema import SchemaResource
 
@@ -24,10 +25,14 @@ ALLOWED_ACTIONS = frozenset({
     "sql",
     "verify",
     "render",
+    "monthly",
     "tool.query_sales",
     "tool.compare_months",
     "tool.plan_monthly",
 })
+
+# 限制包含敏感文本的参数只能走对应的权限检查，避免借渲染等动作跳过预检。
+_GUARDED_INPUTS = {SQLInput: "sql", VerifyInput: "verify", ClarifyInput: "clarify"}
 
 
 @dataclass(frozen=True)
@@ -271,9 +276,20 @@ class PermissionGuardMiddleware(AgentMiddleware):
     def before_action(self, context, action, payload):
         if action not in self.allowed_actions:
             raise QueryDenied(f"动作未获授权：{action}")
-        if action in ("sql", "verify") and isinstance(payload, str):
-            precheck_sql(payload, allowed_tables=self.allowed_tables)
-        if action in ("clarify", "tool.query_sales", "tool.compare_months") and isinstance(payload, str):
+        # 老调用者可直接传文本。结构化输入必须与动作匹配，字段类型异常一律拒绝。
+        guarded_action = _GUARDED_INPUTS.get(type(payload))
+        if guarded_action is not None and guarded_action != action:
+            raise QueryDenied("动作与参数类型不匹配")
+        if action in ("sql", "verify"):
+            sql = payload.sql if guarded_action else payload
+            if type(sql) is not str:
+                raise QueryDenied("SQL 动作参数类型错误")
+            precheck_sql(sql, allowed_tables=self.allowed_tables)
+        if action in ("clarify", "tool.query_sales", "tool.compare_months"):
+            if guarded_action == "clarify":
+                payload = payload.question
+            if type(payload) is not str:
+                raise QueryDenied("问题参数类型错误")
             if is_denied_question(payload):
                 raise QueryDenied("仅允许查询已授权的订单和退款字段。")
 

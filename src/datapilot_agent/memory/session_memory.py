@@ -18,6 +18,14 @@ FOLLOWUP = re.compile(r"(?:那|那么|换成)?\s*(0?[1-9]|1[0-2])\s*月\s*(?:呢
 METRIC = re.compile(r"销售额|订单|退款|实付|净额|金额|营收")
 
 
+def resolve_question(topic: MonthTopic | None, question: str) -> str | None:
+    """按已确认主题补全单月追问。缺少前文时返回 None，其他问题保留原文。"""
+    followup = FOLLOWUP.fullmatch(question.strip())
+    if not followup:
+        return question
+    return topic.resolve(int(followup[1])) if topic else None
+
+
 class AgentMemory:
     def __init__(self):
         self.history = defaultdict(list)
@@ -27,11 +35,7 @@ class AgentMemory:
 
     def resolve(self, conv_id, question):
         """仅处理单月简短追问。缺少前文时返回 None，避免跨会话猜测。"""
-        followup = FOLLOWUP.fullmatch(question.strip())
-        if not followup:
-            return question
-        topic = self.topics.get(conv_id)
-        return topic.resolve(int(followup[1])) if topic else None
+        return resolve_question(self.topics.get(conv_id), question)
 
     def confirm(self, conv_id, question):
         """只继承成功查询中唯一明确的年月。多月对比和单日问题不套用。"""

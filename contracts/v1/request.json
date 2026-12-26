@@ -1,0 +1,18 @@
+{
+  "request_id": "demo-001",
+  "model_version": "mock",
+  "dialect": "sqlite",
+  "question": "2025 年 3 月净销售额是多少？",
+  "schema": [
+    "orders(id,day,paid_cents)",
+    "refunds(order_id,cents)"
+  ],
+  "rules": [
+    "按下单月",
+    "订单均已支付",
+    "减去所有成功退款",
+    "单位为分"
+  ],
+  "attempt": 1,
+  "feedback": null
+}
