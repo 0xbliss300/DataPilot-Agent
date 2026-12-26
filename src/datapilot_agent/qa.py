@@ -5,9 +5,9 @@ import os
 from time import monotonic
 from uuid import uuid4
 
-from .action import ActionExecutor, ToolAction, ToolInput, ToolResult
-from .core.state import RunState
-from .core.middleware import MiddlewarePipeline
+from .action import ToolAction, ToolInput
+from .agents.date_agent import ToolAgent
+from .core.team import SQLWorkflowConfig
 from .action.render_action import RenderAction
 from .action.sql_action import SQLAction
 from .agents.sql_analyst import SQLAnalystAgent
@@ -154,21 +154,12 @@ class ChatSession:
     def invoke_tool(self, name, arguments, *, deadline=None):
         """独立本地工具请求，返回 ActionOutput[ToolResult]，不调用模型或业务库。"""
         context = self.root_context(agent_name="main", deadline=deadline)
-        self.last_state = RunState()
-        pipeline = MiddlewarePipeline.with_defaults(
-            [TracingMiddleware(self.tracer)], clock=self.clock, max_tool_calls=1)
-        executor = ActionExecutor(pipeline)
-
-        def span(stage, **meta):
-            return pipeline.around(context, stage, **meta)
-
-        action = ToolAction(self.tools, state=self.last_state, span=span, clock=self.clock)
-        executor.register(action, ToolInput, ToolResult)
-        with span("request", agent="AgentTeam") as root:
-            output = executor.execute(context, action, ToolInput(name, arguments))
-            root.update(status=output.status.value, error_code=output.error_code,
-                        tool_calls=pipeline.get(BudgetGuardMiddleware).tool_calls)
-            return output
+        agent = ToolAgent().bind(context, self.memory, None, ToolAction(self.tools),
+                                 TracingMiddleware(self.tracer), clock=self.clock).build()
+        try:
+            return agent.receive(ToolInput(name, arguments))
+        finally:
+            self.last_state = agent.state
 
     def ask(self, question, *, observer=None, turn_cache=None, emit=None, item_id=None,
             deadline=None, context=None, clock=None):
@@ -191,6 +182,9 @@ class ChatSession:
                deadline=None, context=None, clock=None):
         """执行已装配请求。固定演示沿用契约样例中的 request_id。"""
         self.last_state = None
+        # 进入流程前还没有运行状态，先拒绝错误类型，避免清理阶段掩盖异常。
+        if type(request) is not GenerateSQLRequest:
+            raise TypeError("请求必须是 GenerateSQLRequest")
         clock = clock or self.clock
         context = context or self.root_context(request_id=request.request_id, deadline=deadline, clock=clock)
         if (request.request_id != context.request_id or request.dialect != context.dialect
@@ -221,17 +215,15 @@ class ChatSession:
             BudgetGuardMiddleware(clock=clock),
             TracingMiddleware(self.tracer),
             PermissionGuardMiddleware(policy=getattr(self.resource, "policy", None)),
+            workflow_config=SQLWorkflowConfig(
+                clock=clock, emit=emit, policy=self.policy, probe_resource=self.probe_resource,
+                item_id=request.request_id if item_id is None else item_id, release_execution=True,
+            ),
         ).build()
-        agent.team.probe_resource = self.probe_resource
-        agent.team.clock = clock
-        agent.team.emit = emit
-        agent.team.release_execution = True
-        agent.team.policy = self.policy
-        agent.team.item_id = request.request_id if item_id is None else item_id
         try:
             return UserProxyAgent(agent).receive(request).content
         finally:
-            self.last_state = agent.team.state
+            self.last_state = agent.state
             # 独立调用的子上下文没有外层主请求负责回收，只保留活动根下的共享数据。
             if context.parent_request_id is None or not self.tracer.active:
                 self.memory.execution.release(context, standalone=True)

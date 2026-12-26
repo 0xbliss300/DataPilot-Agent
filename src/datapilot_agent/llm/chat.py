@@ -38,6 +38,8 @@ class ModelIdentity:
 
 
 class ChatClient(ModelIdentity):
+    requires_timeout = True
+
     def __init__(self, provider, model, base, key, transport=None):
         super().__init__()
         url = httpx.URL(base)

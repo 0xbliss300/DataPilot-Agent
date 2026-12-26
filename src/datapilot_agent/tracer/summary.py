@@ -76,7 +76,7 @@ def build_summary(spans: list[dict]) -> TraceSummary:
     main = calls("main.generate")
     replan = calls("planner.replan")
     sql_model = calls("llm.generate")
-    models = main + replan + sql_model
+    models = main + replan + sql_model + calls("agent.thinking")
     sql = calls("sql.execute")
     probes = calls("probe.execute")
     usage = [(_token(r, "input_tokens"), _token(r, "output_tokens")) for r in models]

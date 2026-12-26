@@ -35,11 +35,39 @@ DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询�
 
 例如，查询“2024 年上半年哪个月净销售额最高，同时看看订单数”时，主模型给出起止月份和两项指标。`PlannerAgent` 分别查询每月净销售额和订单数，检查月份是否齐全，再找出净销售额最高的月份及对应订单数。若某项结果缺少月份，规划器保留已完成的指标，只为缺失的那一项调整查询方式。
 
+### 如何装配一个 Agent
+
+[ConversableAgent](src/datapilot_agent/core/base_agent.py) 每个实例绑定一个请求。调用 `bind()` 绑定上下文、记忆、可选客户端、动作和中间件，再用 `build()` 校验依赖并创建流程。重复构建复用同一流程。调用 `receive(request)` 会进入 `generate_reply()`，状态依次为 `NEW → BOUND → BUILT → RUNNING → BUILT`。异常退出也会恢复到 `BUILT`。同一实例不能重绑或重入，新请求请创建新实例。
+
+安装项目后，可在 Python 中运行下面的 [DateAgent](src/datapilot_agent/agents/date_agent.py) 示例。它只调用本地月份偏移工具，无需建库或配置模型。`"mock"` 是上下文中的版本标识，客户端传入 `None`。
+
+```python
+from datapilot_agent.action.tool_action import ToolAction
+from datapilot_agent.agents.date_agent import DateAgent, DateRequest
+from datapilot_agent.core.context import AgentContext
+from datapilot_agent.memory import AgentMemory
+from datapilot_agent.resource.tool import date_tools
+
+context = AgentContext("demo", "date-1", "mock", agent_name="date")
+agent = DateAgent().bind(context, AgentMemory(), None, ToolAction(date_tools())).build()
+result = agent.receive(DateRequest("2025-01", -1))
+assert result.status == "success"
+print(result.data.value.month)  # 2024-12
+```
+
+[默认单动作流程](src/datapilot_agent/core/workflow.py) 仅在角色需要模型时执行 `thinking`，随后运行 `act`。成功时由 `review` 检查数据，通过后才调用 `finalize`。澄清、不支持、拒绝和失败都会直接返回，即使标记为可重试也不会自动重试。流程不会自动写入对话历史。
+
+自定义角色需声明请求类型和动作输入、输出类型，并显式授权新的动作名。每次 `act` 都会收到一个 [AgentRuntime](src/datapilot_agent/core/agent_runtime.py)，可读取上下文、尝试序号和候选编号，检查预算，并通过 `runtime.execute_action(self.action, payload)` 执行一次动作。必须原样返回这次调用的结果，退出 `act` 后执行入口失效。框架只适用于可信的同步角色代码，不能隔离任意 Python 代码。
+
+接入[通用文本模型](tests/test_non_sql_agent.py)时，设置 `requires_model = True` 并声明 `response_type`。客户端的 `provider`、`model`、`prompt_version` 要与上下文一致，`generate(request, *, timeout)` 接收剩余阶段预算（秒）。请求和响应都要携带匹配的 `request_id` 和 `model_version`，响应还要匹配 `source` 且 `finish_reason == "stop"`。文本字段由角色定义，示例用 `content`。超时或契约不符时不会执行后续动作。
+
 ### 一次查询如何执行
 
 [ChatSession](src/datapilot_agent/qa.py) 为每个问题创建请求，由 `UserProxyAgent` 转交给 `SQLAnalystAgent`。[AgentTeam](src/datapilot_agent/core/team.py) 用独立的 `RunState` 记录本次请求的生成次数、查库次数、缓存命中和停止原因。
 
 团队每轮把五种动作注册到同一个 [ActionExecutor](src/datapilot_agent/action/executor.py)。执行器检查[输入类型](src/datapilot_agent/action/payloads.py)和[结果类型](src/datapilot_agent/action/results.py)，复用团队的权限、预算和追踪中间件。每个动作通过 `run(context, payload)` 返回 `ActionOutput`。模型生成与重试由团队调度。
+
+SQL 专家在 `build()` 时直接创建 `AgentTeam`，由团队统一管理重试预算。每次 `act` 只提交当前候选的查询动作。调用 `bind(..., workflow_config=SQLWorkflowConfig(...))` 可传入时钟、事件回调、复查策略、探针资源、样本编号及缓存清理选项。复查策略须与上下文一致。`ChatSession` 设置 `release_execution=True`，请求结束后释放执行缓存。底层固定回放保留原位置参数和默认值 `False`，允许复用同一请求的执行记录。旧 SQL 回放客户端仍可提供 `generate(request)`，在线客户端需支持关键字参数 `timeout`。
 
 ![SQL 专家处理查询、执行校验和有限重试的流程](docs/query-flow.svg)
 
@@ -401,6 +429,12 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl
 旧日志缺少 UTC 时，工具按文件修改时间和行序近似排序，优先展示有时间戳的新记录。旧版探针只记录汇总次数时保留该值，缺失的探针耗时和排队耗时不参加分位数计算。缺失的阶段明细无法还原，损坏的叶记录可能导致少计。
 
 ## 运行测试
+
+在仓库根目录运行生命周期、非 SQL 角色、中间件、资源统计和固定回放专项测试。
+
+```bash
+conda run -n datapilot-agent python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
+```
 
 只克隆本仓库即可运行下面的离线测试。它们覆盖会话隔离、月份追问、重试预算、分层追踪和两种模型协议。测试模拟模型响应，在临时 SQLite 数据库中执行查询，无需 API 密钥。
 

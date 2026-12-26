@@ -20,6 +20,10 @@ class TraceStatus(StrEnum):
 class TraceStage(StrEnum):
     """追踪阶段名称枚举。"""
     REQUEST = "request"
+    AGENT_THINKING = "agent.thinking"
+    AGENT_ACT = "agent.act"
+    AGENT_REVIEW = "agent.review"
+    AGENT_FINALIZE = "agent.finalize"
     QUEUE_WAIT = "queue.wait"
     MAIN_GENERATE = "main.generate"
     PLANNER_RUN = "planner.run"

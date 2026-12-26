@@ -31,6 +31,25 @@ class AgentError(Exception):
         super().__init__(message or resolved_code)
 
 
+class AgentConfigurationError(ValueError, AgentError):
+    """装配策略或依赖不合法。"""
+    code = "INVALID_INPUT"
+
+
+class AgentBindingError(AgentConfigurationError):
+    """所需依赖缺失或类型不符。"""
+
+
+class AgentLifecycleError(RuntimeError, AgentError):
+    """未构建、重复绑定或同实例重入。"""
+    code = "RUNTIME_ERROR"
+
+
+class AgentReviewError(ValueError, AgentError):
+    """动作完成但业务检查未批准。"""
+    code = "INVALID_RESPONSE"
+
+
 class BudgetExhaustedError(ValueError, AgentError):
     """生成次数或预算耗尽异常，兼容 ValueError 捕获。"""
 

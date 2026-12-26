@@ -103,12 +103,102 @@ class TestCoreFrameworkImports(unittest.TestCase):
             "datapilot_agent.core.middleware",
             "datapilot_agent.core.agent",
             "datapilot_agent.core.base_agent",
+            "datapilot_agent.core.agent_types",
+            "datapilot_agent.core.agent_runtime",
+            "datapilot_agent.core.workflow",
             "datapilot_agent.core.team",
             "datapilot_agent.memory.session_memory",
             "datapilot_agent.tracer.tracer",
         ):
             with self.subTest(module=mod):
                 self.assertIsNotNone(importlib.import_module(mod))
+
+
+class TestSQLAgentAssembly(SessionCase):
+    def test_submit_rejects_request_before_assembly(self):
+        from types import SimpleNamespace
+
+        session = self.session()
+        request = SimpleNamespace(request_id="r", model_version="test", dialect=DEMO.dialect)
+        with self.assertRaises(TypeError):
+            session.submit(request)
+        self.assertIsNone(session.last_state)
+        self.assertFalse(session.client.requests)
+        self.assertEqual(self.db.executions, 0)
+
+    def test_candidate_cannot_replace_model_sql(self):
+        from datapilot_agent.action.payloads import SQLInput
+
+        memory = AgentMemory()
+        ctx = AgentContext("conv", DEMO.request_id, "mock")
+        action = SQLAction(self.db, memory)
+        agent = SQLAnalystAgent().bind(ctx, memory, MockLLMClient(), action, RenderAction()).build()
+
+        def substitute(response, *, runtime):
+            return runtime.execute_action(action, SQLInput("SELECT 1", runtime.candidate_id))
+
+        with patch.object(agent, "act", side_effect=substitute), self.assertRaises(QueryDenied):
+            agent.receive(DEMO)
+        self.assertEqual(self.db.executions, 0)
+        self.assertFalse(memory.results)
+
+    def test_build_and_candidate_scope(self):
+        from dataclasses import replace
+        from datapilot_agent.core.agent_types import AgentLifecycle
+        from datapilot_agent.core.errors import AgentBindingError, AgentLifecycleError
+        from datapilot_agent.core.team import SQLWorkflowConfig
+
+        memory = AgentMemory()
+        ctx = AgentContext("conv", DEMO.request_id, "mock")
+        action = SQLAction(self.db, memory)
+        agent = SQLAnalystAgent().bind(ctx, memory, MockLLMClient(), action, RenderAction(),
+                                       workflow_config=SQLWorkflowConfig(release_execution=True)).build()
+        self.assertIs(agent.workflow, agent.team)
+        with self.assertRaises(AgentBindingError):
+            agent.receive(replace(DEMO, request_id="other", question="那4月呢"))
+        self.assertFalse(memory.history)
+        with patch.object(agent, "act", wraps=agent.act) as act:
+            self.assertIn("13500", agent.generate_reply(DEMO).content)
+        runtime = act.call_args.kwargs["runtime"]
+        self.assertEqual((runtime.attempt, runtime.candidate_id), (1, DEMO.request_id + "#a1"))
+        with self.assertRaises(AgentLifecycleError):
+            runtime.execute_action(action, None)
+        self.assertEqual(agent.lifecycle, AgentLifecycle.BUILT)
+        self.assertEqual(self.db.executions, 1)
+        self.assertFalse(memory.results)
+
+    def test_invalid_sql_assembly(self):
+        from datapilot_agent.core.errors import AgentBindingError, AgentConfigurationError
+        from datapilot_agent.core.team import SQLWorkflowConfig
+
+        memory = AgentMemory()
+        ctx = AgentContext("conv", DEMO.request_id, "mock")
+        action = SQLAction(self.db, memory)
+        client = MockLLMClient()
+        for args in ((None, action, RenderAction()), (client, RenderAction(), RenderAction()),
+                     (client, action, None)):
+            with self.assertRaises(AgentBindingError):
+                SQLAnalystAgent().bind(ctx, memory, *args).build()
+        with self.assertRaises(AgentConfigurationError):
+            SQLAnalystAgent().bind(ctx, memory, client, action, RenderAction(),
+                                   workflow_config=SQLWorkflowConfig(policy=Policy("H"))).build()
+        client.requires_timeout = True
+        with self.assertRaises(AgentBindingError):
+            SQLAnalystAgent().bind(ctx, memory, client, action, RenderAction()).build()
+        self.assertEqual(self.db.executions, 0)
+
+    def test_non_sql_response_rejected_in_sql_workflow(self):
+        from types import SimpleNamespace
+        from datapilot_agent.core.errors import ContractViolationError
+
+        session = self.session()
+        response = SimpleNamespace(request_id="r", model_version="test", source="openai",
+                                   finish_reason="stop", content="no query")
+        with patch.object(session.client, "generate", return_value=response):
+            with self.assertRaises(ContractViolationError):
+                session.ask("订单数", context=session.root_context(request_id="r"))
+        self.assertEqual(self.db.executions, 0)
+        self.assertFalse(session.memory.results)
 
 
 class TestContextAndMiddlewareP0(SessionCase):

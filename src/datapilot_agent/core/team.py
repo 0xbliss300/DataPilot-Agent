@@ -1,15 +1,17 @@
 """同步编排。每个请求只有一个生成预算，失败、超时与澄清均在这里统一终止。"""
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import partial
 from time import monotonic
+from typing import Callable
 
-from .errors import BudgetExhaustedError
+from .agent_runtime import AgentRuntime
+from .errors import AgentConfigurationError, BudgetExhaustedError
 from .message import AgentMessage, AgentReviewInfo
 from .middleware import (
     BudgetGuardMiddleware,
     ContractGuardMiddleware,
     LoopGuardMiddleware,
-    MiddlewarePipeline,
     TracingMiddleware,
     extract_usage,
     stage_budget,
@@ -31,16 +33,46 @@ from ..resource.base import QueryDenied
 from ..verification.policy import Policy
 
 
+@dataclass(frozen=True)
+class SQLWorkflowConfig:
+    """批次策略由外层提供，独立回放保留原有缓存所有权。"""
+    clock: Callable[[], float] = monotonic
+    emit: Callable | None = None
+    policy: Policy | None = None
+    probe_resource: ProbeResource | None = None
+    item_id: str | int | None = None
+    release_execution: bool = False
+
+    def __post_init__(self):
+        if (not callable(self.clock) or (self.emit is not None and not callable(self.emit))
+                or (self.policy is not None and not isinstance(self.policy, Policy))
+                or (self.probe_resource is not None and not isinstance(self.probe_resource, ProbeResource))
+                or type(self.release_execution) is not bool):
+            raise AgentConfigurationError("无效的 SQL 流程配置")
+
+
 class AgentTeam:
-    def __init__(self, analyst, *, clock=None):
+    def __init__(self, analyst, *, config=None, clock=None):
+        config = config or SQLWorkflowConfig()
         self.agent = analyst
         self.context = analyst.context
-        self.emit = None
-        self.release_execution = False
-        self.policy = Policy(config=self.context.verification)
-        self.item_id = None
-        self.clock = clock or monotonic
-        self.pipeline = getattr(analyst, "pipeline", None) or MiddlewarePipeline(analyst.middleware)
+        self.emit = config.emit
+        self.release_execution = config.release_execution
+        self.policy = config.policy or Policy(config=self.context.verification)
+        self.probe_resource = config.probe_resource
+        self.item_id = config.item_id
+        self.clock = clock or config.clock
+        self.pipeline = analyst.pipeline
+        if config.policy is not None and config.policy.config != self.context.verification:
+            raise AgentConfigurationError("复查策略与上下文不一致")
+
+    def _execute_candidate(self, expected_sql, action, payload):
+        """角色只能使用已绑定的查询实例，预检、缓存和拒绝回调仍走原入口。"""
+        if (action is not self.agent.action or type(payload) is not SQLInput
+                or type(payload.sql) is not str or payload.sql != expected_sql
+                or payload.candidate_id != self.state.candidate_id or payload.purpose != "candidate"):
+            return ActionOutput.denied("未授权的候选动作")
+        return self.execute_sql(payload)
 
     def _check_budget(self):
         budget_guard = self.pipeline.get(BudgetGuardMiddleware)
@@ -352,7 +384,13 @@ class AgentTeam:
 
                 state.stage = "EXECUTE"
 
-                output = agent.act(response)
+                # 固定通过契约检查的 SQL，查询、复查与修订反馈均使用同一候选。
+                candidate_sql = response.sql
+                output = AgentRuntime.run_act(
+                    agent, response, execute=partial(self._execute_candidate, candidate_sql),
+                    check_budget=self._check_budget,
+                    attempt=state.attempt, candidate_id=state.candidate_id,
+                )
 
                 if output.status == "success":
                     with self.span("review", agent="SQLAnalystAgent") as check:
@@ -373,7 +411,7 @@ class AgentTeam:
                         fresh = state.decision is None
                         if fresh:
                             self._check_bindings()
-                            payload = VerifyInput(request, response.sql, output.data,
+                            payload = VerifyInput(request, candidate_sql, output.data,
                                                   state.candidate_id, self.item_id)
                             verification = VerifierAgent.review(
                                 self._run_action, self.verify, payload, state, self.policy, self.span,
@@ -383,9 +421,9 @@ class AgentTeam:
                         decision = state.decision
                         state.risk_tags = decision.risk.tags
                         repeated = (
-                            loop_guard.has_failure(response.sql, decision.code)
+                            loop_guard.has_failure(candidate_sql, decision.code)
                             if loop_guard is not None
-                            else (response.sql.strip(), decision.code) in state.seen_failures
+                            else (candidate_sql.strip(), decision.code) in state.seen_failures
                         )
                         if not fresh:
                             reason = "ALREADY_VERIFIED" if repeated else "REVISED_UNVERIFIED"
@@ -413,11 +451,11 @@ class AgentTeam:
 
                 # 只有可修复错误才能进入下一轮。由 AgentTeam 与 LoopGuard 统一决定修订和重复错误终止。
                 self._check_budget()
-                key = response.sql.strip(), review.code
+                key = candidate_sql.strip(), review.code
                 attempt["error_code"] = review.code
                 if loop_guard is not None:
                     try:
-                        loop_guard.check_failure(response.sql, review.code)
+                        loop_guard.check_failure(candidate_sql, review.code)
                     except RuntimeError:
                         state.stop_reason = "REPEATED_ERROR"
                         state.stage = "FAILED"
@@ -431,8 +469,8 @@ class AgentTeam:
                     state.stage = "FAILED"
                     raise BudgetExhaustedError("查询未通过检查，请换个问法")
                 if loop_guard is not None:
-                    loop_guard.record_failure(response.sql, review.code)
+                    loop_guard.record_failure(candidate_sql, review.code)
                 state.seen_failures.add(key)
-                state.feedback = dict(previous_sql=response.sql, code=review.code, hint=hint)
+                state.feedback = dict(previous_sql=candidate_sql, code=review.code, hint=hint)
                 attempt["status"] = "retry"
                 request = replace(request, attempt=state.attempt + 1, feedback=state.feedback)

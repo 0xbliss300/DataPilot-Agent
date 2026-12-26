@@ -187,7 +187,9 @@ class BudgetGuardMiddleware(AgentMiddleware):
         self.tool_calls = 0
 
     def before(self, context, request):
-        if not 1 <= request.attempt <= context.max_attempts <= 3:
+        # 没有修订协议的单轮请求只占首次生成。SQL 的轮次和反馈仍由契约守卫校验。
+        attempt = getattr(request, "attempt", 1)
+        if type(attempt) is not int or not 1 <= attempt <= context.max_attempts <= 3:
             raise BudgetExhaustedError("Budget exceeded")
         context.stage_timeout(context.llm_timeout, now=self._now())
 
@@ -195,8 +197,8 @@ class BudgetGuardMiddleware(AgentMiddleware):
         context.budget.check(self._now())
         if action == "verify":
             context.stage_timeout(context.sql_timeout, now=self._now())
-        if self.max_tool_calls is not None and action.startswith("tool."):
-            if self.tool_calls >= self.max_tool_calls:
+        if action.startswith("tool."):
+            if self.max_tool_calls is not None and self.tool_calls >= self.max_tool_calls:
                 raise BudgetExhaustedError("查询次数已达上限，仅展示已执行的结果。未查询的指标无法确认。")
             self.tool_calls += 1
 
@@ -212,22 +214,43 @@ class BudgetGuardMiddleware(AgentMiddleware):
         return None
 
 
+class ModelContractGuard(AgentMiddleware):
+    """通用生成契约只核对身份和终态，具体响应类型由角色检查。"""
+    priority = 30
+
+    def before(self, context, request):
+        if (getattr(request, "request_id", None) != context.request_id
+                or getattr(request, "model_version", None) != context.model_version):
+            raise ContractViolationError("INVALID_INPUT")
+
+    def after(self, context, response):
+        if (getattr(response, "request_id", None) != context.request_id
+                or getattr(response, "model_version", None) != context.model_version
+                or getattr(response, "source", None) != context.source):
+            raise ContractViolationError("INVALID_RESPONSE")
+        if getattr(response, "finish_reason", None) != "stop":
+            raise ContractViolationError("TRUNCATED")
+
+
 class ContractGuardMiddleware(AgentMiddleware):
     """校验生成请求/响应契约及模型/策略身份绑定，防止配置漂移。"""
 
     priority: int = 30
 
     def before(self, context, request):
-        if (request.request_id != context.request_id or request.model_version != context.model_version
+        if (type(getattr(request, "attempt", None)) is not int
+                or request.request_id != context.request_id or request.model_version != context.model_version
                 or request.dialect != context.dialect or not request.schema or not request.rules
                 or (request.attempt == 1) != (request.feedback is None)):
             raise ContractViolationError("INVALID_INPUT")
 
     def after(self, context, response):
-        if response.finish_reason != "stop":
+        if getattr(response, "finish_reason", None) != "stop":
             raise ContractViolationError("TRUNCATED")
-        if (response.request_id != context.request_id or response.model_version != context.model_version
-                or not response.sql.strip() or response.source != context.source):
+        if (getattr(response, "request_id", None) != context.request_id
+                or getattr(response, "model_version", None) != context.model_version
+                or not isinstance(getattr(response, "sql", None), str)
+                or not response.sql.strip() or getattr(response, "source", None) != context.source):
             raise ContractViolationError("INVALID_RESPONSE", "Invalid generation response")
 
     @staticmethod
@@ -352,14 +375,15 @@ class MiddlewarePipeline:
         *,
         clock=None,
         include_loop: bool = True,
+        contract_guard=ContractGuardMiddleware,
         max_tool_calls: int | None = None,
     ) -> "MiddlewarePipeline":
         """补齐缺失的内置守卫并按优先级稳定排序。"""
         items = list(middleware)
         if not any(isinstance(m, BudgetGuardMiddleware) for m in items):
             items.append(BudgetGuardMiddleware(clock=clock, max_tool_calls=max_tool_calls))
-        if not any(isinstance(m, ContractGuardMiddleware) for m in items):
-            items.append(ContractGuardMiddleware())
+        if contract_guard is not None and not any(isinstance(m, contract_guard) for m in items):
+            items.append(contract_guard())
         if not any(isinstance(m, PermissionGuardMiddleware) for m in items):
             items.append(PermissionGuardMiddleware())
         if include_loop and not any(isinstance(m, LoopGuardMiddleware) for m in items):

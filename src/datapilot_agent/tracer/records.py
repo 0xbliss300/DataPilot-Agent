@@ -24,8 +24,8 @@ _REASON = STOP_REASONS | frozenset(item.value for item in SkipReason)
 _ENUM = {
     "stage": set(item.value for item in TraceStage),
     "agent": set("""Web MainAgent PlannerAgent AgentTeam SalesTool ClarifierAgent ClarifyAction
-                  SQLAnalystAgent SQLAction VerifierAgent RenderAction ToolAction""".split()),
-    "agent_name": {"main", "planner", "sql_analyst"},
+                  ConversableAgent DateAgent ToolAgent SQLAnalystAgent SQLAction VerifierAgent RenderAction ToolAction""".split()),
+    "agent_name": {"main", "planner", "sql_analyst", "date", "tool"},
     "tool_name": {"query_sales", "compare_months", "month_offset"},
     "resource_name": {"business_db", "probe_db", "date_tools"},
     "resource_type": {"sql", "probe", "tool"},

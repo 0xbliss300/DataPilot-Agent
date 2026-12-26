@@ -1,47 +1,110 @@
-import inspect
+"""可装配的同步智能体。每个实例绑定一个请求，流程负责业务步骤。"""
+from abc import abstractmethod
+from time import monotonic
 
-from .agent import Agent
+from .agent import Agent, RequestT, ReplyT
+from .agent_runtime import AgentRuntime
+from .agent_types import AgentBindings, AgentLifecycle
+from .context import AgentContext
+from .errors import AgentBindingError, AgentLifecycleError
 from .message import AgentReviewInfo
-from .middleware import MiddlewarePipeline
-from .team import AgentTeam
-from ..action.sql_action import SQLAction
-from ..llm.base import BaseLLMClient
+from .middleware import MiddlewarePipeline, ModelContractGuard
+from .workflow import AgentWorkflow, SingleActionWorkflow
+from ..action.base import Action
+from ..memory import AgentMemory
 
 
-def _has_explicit_param(fn, name: str) -> bool:
-    try:
-        param = inspect.signature(fn).parameters.get(name)
-    except (TypeError, ValueError):
-        return False
-    return param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
+class ConversableAgent(Agent[RequestT, ReplyT]):
+    bindings: AgentBindings
+    workflow: AgentWorkflow
+    lifecycle = AgentLifecycle.NEW
+    requires_model = False
+    trace_name = "ConversableAgent"
+    request_type = input_type = output_type = None
+    response_type = None
 
+    context = property(lambda self: self.bindings.context)
+    memory = property(lambda self: self.bindings.memory)
+    client = property(lambda self: self.bindings.client)
+    action = property(lambda self: self.bindings.action)
+    pipeline = property(lambda self: self.bindings.pipeline)
+    middleware = property(lambda self: self.pipeline.middlewares)
 
-class ConversableAgent(Agent):
-    def bind(self, context, memory, client: BaseLLMClient, action: SQLAction, renderer, *middleware):
-        """绑定本次请求使用的客户端、动作和中间件管道。"""
-        self.context, self.memory, self.client = context, memory, client
-        self.action, self.renderer = action, renderer
-        self.pipeline = MiddlewarePipeline.with_defaults(middleware)
-        self.middleware = self.pipeline.middlewares
+    def bind(self, context, memory, client=None, action=None, *middleware, clock=monotonic):
+        """绑定可信的请求依赖，不在装配时调用模型和资源。"""
+        if self.lifecycle != AgentLifecycle.NEW:
+            raise AgentLifecycleError("智能体已经绑定，请为新请求创建新实例")
+        if not isinstance(context, AgentContext) or not isinstance(memory, AgentMemory) or not callable(clock):
+            raise AgentBindingError("缺少有效的上下文、记忆或时钟")
+        pipeline = self.create_pipeline(middleware, clock)
+        self.bindings = AgentBindings(context, memory, client, action, pipeline, clock)
+        self.lifecycle = AgentLifecycle.BOUND
         return self
+
+    def create_pipeline(self, middleware, clock):
+        """单动作流程不需要循环守卫。模型角色额外核对生成契约。"""
+        return MiddlewarePipeline.with_defaults(
+            middleware, clock=clock, include_loop=False, max_tool_calls=1,
+            contract_guard=ModelContractGuard if self.requires_model else None,
+        )
+
+    def validate_bindings(self):
+        """具体角色在此补充自身的依赖约束。"""
+        if (not isinstance(self.action, Action) or not callable(self.action.run)
+                or type(self.action.name) is not str or not self.action.name.strip()):
+            raise AgentBindingError("缺少有效的动作")
+        if self.requires_model and not callable(getattr(self.client, "generate", None)):
+            raise AgentBindingError("模型角色需要可调用的客户端")
+
+    def create_workflow(self):
+        return SingleActionWorkflow(self)
 
     def build(self):
-        if not self.context.conv_id or not self.context.request_id:
-            raise ValueError("Missing session identifiers")
-        self.team = AgentTeam(self)
+        """仅在依赖验证通过后发布流程。重复构建返回同一个实例。"""
+        if self.lifecycle == AgentLifecycle.BUILT:
+            return self
+        if self.lifecycle != AgentLifecycle.BOUND:
+            raise AgentLifecycleError("请先绑定依赖，运行期间不能重新构建")
+        self.validate_bindings()
+        workflow = self.create_workflow()
+        if not callable(getattr(workflow, "run", None)):
+            raise AgentBindingError("执行流程必须提供 run 方法")
+        self.workflow = workflow
+        self.lifecycle = AgentLifecycle.BUILT
         return self
 
-    def receive(self, request):
-        """旧入口和 ChatSession 共用 Team，避免内外两层生成循环。"""
-        return self.team.run(request)
+    def receive(self, request: RequestT) -> ReplyT:
+        return self.generate_reply(request)
 
-    def thinking(self, request, *, timeout=None):
-        if timeout is not None and _has_explicit_param(self.client.generate, "timeout"):
-            return self.client.generate(request, timeout=timeout)
-        return self.client.generate(request)
+    def prepare_run(self):
+        """按需初始化请求级状态，调用时已经进入运行态。"""
+
+    def generate_reply(self, request: RequestT) -> ReplyT:
+        """统一入口拒绝同实例重入，异常退出后恢复已构建状态。"""
+        if self.lifecycle != AgentLifecycle.BUILT:
+            raise AgentLifecycleError("智能体尚未构建或正在运行，请先完成 bind().build()")
+        if self.request_type is not None and type(request) is not self.request_type:
+            raise TypeError("请求类型与角色不符")
+        if getattr(request, "request_id", self.context.request_id) != self.context.request_id:
+            raise AgentBindingError("请求编号与已绑定的上下文不一致")
+        self.lifecycle = AgentLifecycle.RUNNING
+        try:
+            self.prepare_run()
+            return self.workflow.run(request)
+        finally:
+            self.lifecycle = AgentLifecycle.BUILT
+
+    def thinking(self, request, *, timeout):
+        """模型角色显式传递剩余超时秒数。规则角色跳过此阶段。"""
+        return self.client.generate(request, timeout=timeout)
+
+    @abstractmethod
+    def act(self, response, *, runtime: AgentRuntime):
+        """将本轮输入转换为已注册动作的参数，返回受控执行结果。"""
 
     def review(self, output):
         return AgentReviewInfo(True)
+
+    def finalize(self, output):
+        """默认保留完整动作结果，业务角色可按需转换成功回复。"""
+        return output
