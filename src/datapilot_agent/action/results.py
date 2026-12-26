@@ -4,16 +4,9 @@ from decimal import Decimal
 from typing import Literal, get_args
 
 from ..verification.risk import Risk
+from ..resource.types import QueryResult
 
 ReviewVerdict = Literal["pass", "revise", "skipped", "not_applicable", "error"]
-
-
-@dataclass(frozen=True)
-class QueryResult:
-    """只读查询的数据和耗时（毫秒）。空行集与包含 NULL 的行不同。"""
-    columns: tuple[str, ...]
-    rows: tuple[tuple, ...]
-    elapsed_ms: float
 
 
 @dataclass(frozen=True)

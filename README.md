@@ -115,7 +115,7 @@ DataPilot-Agent/
 │   ├── core/                 # Team 编排、RunState、上下文与中间件
 │   ├── agents/               # MainAgent、用户代理、澄清与 SQL 分析
 │   ├── action/               # 查询执行与表格渲染
-│   ├── resource/             # SQLite 演示数据与只读访问
+│   ├── resource/             # 授权 Schema、只读查询、隔离探针与本地工具
 │   ├── memory/               # 会话历史与查询结果缓存
 │   ├── tracer/               # 请求耗时记录与 JSONL 导出
 │   ├── llm/                  # Mock、本地模型、OpenAI、Anthropic 和生成契约
@@ -387,3 +387,31 @@ python -X utf8 -m unittest tests.test_demo.DemoTest.test_two_sessions -v
 python -X utf8 -m unittest tests.test_demo -v
 python -X utf8 -m unittest discover -s tests -v
 ```
+
+## 资源授权和本地工具
+
+`ChatSession` 在初始化时注册并冻结资源，按用途分配业务库、Schema、独立探针和本地工具。默认演示配置允许 `month_offset`。复用上面的会话即可运行以下示例，无需模型调用或业务查询。
+
+```python
+out = session.invoke_tool("month_offset", {"month": "2025-01", "offset": -1})
+print(out.data.value.month)  # 2024-12
+print(session.last_state.resource_stats["date_tools"].handler_calls)  # 1
+print(session.tracer.summaries[-1]["resources"])
+```
+
+月份格式为 YYYY-MM，偏移为 -1200 到 1200 的整数，结果年份须在 1 到 9999 之间。工具名或参数被拒绝时返回 `denied`，处理函数调用次数为零。自定义工具通过 `ToolResource.register(ToolSpec(...))` 注册可信、快速的本地函数，输入和输出使用标量字段的数据类。冻结后才可调用。同步工具在调用前后核对总预算，无法抢占任意阻塞函数。此入口供应用显式调用，不会扩展 MainAgent 对外发布的工具列表。
+
+显式传入 `ResourcePolicy` 时默认不授权任何工具。例如只开放订单日期和月份偏移可使用以下配置。
+
+```python
+from datapilot_agent.resource import ResourcePolicy
+
+policy = ResourcePolicy(allowed_columns={"orders": ("day",)},
+                        allowed_tools={"month_offset"}, max_rows=20)
+db = SQLiteResource(Path("data/demo.db"), policy=policy)
+print(db.schema.tables())  # ['orders(day)']
+```
+
+SQL 资源必须接受 `timeout_seconds` 和 `max_rows`。业务库及探针受 2 秒、100 行和请求剩余时间约束。表与函数权限用于预检，字段授权由 SQLite 回调执行。默认保留 v1 提示和契约。客户端及会话显式选用以 `schema-v2` 结尾的提示版本时，SQL 请求的 rules 追加字段类型、单位和关联粒度描述。
+
+追踪汇总的 `resources` 按业务库、探针和工具分别记录。预检拒绝没有驱动调用，授权回调拒绝已有驱动调用，合法空结果计成功，命中缓存只计逻辑请求和命中。旧版 sql_calls 与 probe_calls 仍保留原口径。

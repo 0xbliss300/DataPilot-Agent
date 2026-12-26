@@ -10,7 +10,7 @@ import re
 
 from ..resource.base import QueryDenied
 from ..resource.schema import SchemaResource
-from ..resource.sqlite_db import FUNCTIONS as DEFAULT_ALLOWED_FUNCTIONS
+from ..resource.policy import FUNCTIONS as DEFAULT_ALLOWED_FUNCTIONS
 
 DENIED_QUESTION_RE = re.compile(
     r"用户表|隐私表|密码|手机号|sqlite_(?:master|schema)|users_secret|删除表|删库",

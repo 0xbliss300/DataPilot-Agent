@@ -219,7 +219,11 @@ class MainAgent(Agent):
                 return dict(reply="仅允许查询已授权的订单和退款字段。", tools=[], main_calls=0,
                             calls=0, executions=0)
 
-            messages = [dict(role="system", content=SYSTEM), *self.history,
+            # 默认主模型包含完整销售规则。字段收紧时只提供当前授权描述。
+            schema = self.session.schema
+            system = SYSTEM if schema.columns == SchemaResource.columns else (
+                "只能通过 query_sales 查询以下授权范围，信息不足请澄清。\n" + schema.to_prompt())
+            messages = [dict(role="system", content=system), *self.history,
                         dict(role="user", content=question)]
             tool = SalesTool(self.session, emit, parent=context, model=sql_model, clock=self.clock)
             results = []

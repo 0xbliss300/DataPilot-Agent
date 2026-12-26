@@ -41,7 +41,6 @@ class ActionExecutor:
                 *, stage: str = "", attempt: int = 0, candidate_id: str = "",
                 on_denied: Callable[[QueryDenied], ActionOutput[OutputT]] | None = None) -> ActionOutput[OutputT]:
         """按实例身份执行一次。拒绝未注册动作，类型不符抛 TypeError，运行异常原样上抛。"""
-        # 中间件依赖资源层，资源层也从本包导入 QueryResult。
         from ..core.middleware import ActionCall
 
         name = getattr(action, "name", None)

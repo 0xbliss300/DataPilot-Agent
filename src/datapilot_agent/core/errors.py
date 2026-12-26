@@ -10,7 +10,7 @@ from enum import StrEnum
 import httpx
 
 from ..llm.errors import ModelServiceError
-from ..resource.base import QueryDenied, QueryError
+from ..resource.errors import ResourceDenied, QueryError
 from ..tracer.status import CATEGORIES, ERROR_CODES, STOP_REASONS
 
 
@@ -142,7 +142,7 @@ def classify_error(
 
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         decision = _decision("TIMEOUT", status="failed", retryable=False)
-    elif isinstance(exc, (PermissionError, QueryDenied)):
+    elif isinstance(exc, (PermissionError, ResourceDenied)):
         decision = _decision("DENIED", status="denied", retryable=False)
     elif isinstance(exc, (AgentError, ModelServiceError)) and (
         type(exc_code := _as_str(getattr(exc, "code", None))) is str and exc_code in STOP_REASONS

@@ -4,6 +4,9 @@ import os
 from time import monotonic
 from uuid import uuid4
 
+from .action import ActionExecutor, ToolAction, ToolInput, ToolResult
+from .core.state import RunState
+from .core.middleware import MiddlewarePipeline
 from .action.render_action import RenderAction
 from .action.sql_action import SQLAction
 from .agents.sql_analyst import SQLAnalystAgent
@@ -11,10 +14,13 @@ from .agents.user_proxy import UserProxyAgent
 from .core.budget import TimeBudget
 from .core.config import ExecutionConfig, ModelConfig, load_config
 from .core.context import AgentContext
-from .core.middleware import BudgetGuardMiddleware, TracingMiddleware
+from .core.middleware import BudgetGuardMiddleware, TracingMiddleware, PermissionGuardMiddleware
 from .llm.contracts import GenerateSQLRequest
 from .memory.session_memory import AgentMemory
 from .resource.schema import SchemaResource
+from .resource import ResourceRegistry, ResourceType
+from .resource.probe import ProbeResource
+from .resource.tool import date_tools
 from .tracer.tracer import Tracer
 from .verification.policy import Policy
 
@@ -55,7 +61,22 @@ class ChatSession:
         prompt_version=None,
         clock=None,
     ):
-        self.client, self.resource = client, resource
+        self.client = client
+        # 注册表不交给角色。业务查询、合成验证和本地工具分别注入。
+        registry = ResourceRegistry()
+        resource_policy = getattr(resource, "policy", None)
+        registry.register(resource)
+        registry.register(getattr(resource, "schema", SchemaResource()))
+        registry.register(ProbeResource(resource_policy))
+        registry.register(date_tools(resource_policy))
+        registry.freeze()
+        analyst = registry.create_pack({resource.info.name, "sales_schema"})
+        verifier = registry.create_pack({"probe_db"})
+        tools = registry.create_pack({"date_tools"})
+        self.resource = analyst.get(resource.info.name, ResourceType.SQL)
+        self.schema = analyst.get("sales_schema", ResourceType.SCHEMA)
+        self.probe_resource = verifier.get("probe_db", ResourceType.PROBE)
+        self.tools = tools.get("date_tools", ResourceType.TOOL)
         if config is not None:
             if (client.provider, client.model) != (config.model.provider, config.model.model_version):
                 raise ValueError("配置与 SQL 客户端模型不一致")
@@ -117,13 +138,32 @@ class ChatSession:
             agent_name=agent_name,
         )
 
+    def invoke_tool(self, name, arguments, *, deadline=None):
+        """独立本地工具请求，返回 ActionOutput[ToolResult]，不调用模型或业务库。"""
+        context = self.root_context(agent_name="main", deadline=deadline)
+        self.last_state = RunState()
+        pipeline = MiddlewarePipeline.with_defaults(
+            [TracingMiddleware(self.tracer)], clock=self.clock, max_tool_calls=1)
+        executor = ActionExecutor(pipeline)
+
+        def span(stage, **meta):
+            return pipeline.around(context, stage, **meta)
+
+        action = ToolAction(self.tools, state=self.last_state, span=span, clock=self.clock)
+        executor.register(action, ToolInput, ToolResult)
+        with span("request", agent="AgentTeam") as root:
+            output = executor.execute(context, action, ToolInput(name, arguments))
+            root.update(status=output.status.value, error_code=output.error_code,
+                        tool_calls=pipeline.get(BudgetGuardMiddleware).tool_calls)
+            return output
+
     def ask(self, question, *, observer=None, turn_cache=None, emit=None, item_id=None,
             deadline=None, context=None, clock=None):
         """每题分配新的请求编号。失败抛出 ValueError、RuntimeError 或 TimeoutError。"""
         context = context or self.root_context(deadline=deadline, clock=clock)
         request = GenerateSQLRequest(
             context.request_id, context.model_version, context.dialect, question,
-            SchemaResource.tables(), list(SchemaResource.rules),
+            self.schema.tables(), self.schema.prompt_rules(context.prompt_version),
         )
         return self.submit(
             request,
@@ -156,6 +196,9 @@ class ChatSession:
             raise ValueError("上下文超过会话时间预算")
         if deadline is not None and (context.deadline is None or deadline < context.deadline):
             raise ValueError("已装配的请求请先在上下文中收紧截止时间")
+        if self.schema.columns != SchemaResource.columns and (
+                request.schema != self.schema.tables() or request.rules != self.schema.prompt_rules(context.prompt_version)):
+            raise ValueError("请求包含未授权的元数据")
         agent = SQLAnalystAgent().bind(
             context,
             self.memory,
@@ -164,7 +207,9 @@ class ChatSession:
             RenderAction(labels),
             BudgetGuardMiddleware(clock=clock),
             TracingMiddleware(self.tracer),
+            PermissionGuardMiddleware(policy=getattr(self.resource, "policy", None)),
         ).build()
+        agent.team.probe_resource = self.probe_resource
         agent.team.clock = clock
         agent.team.emit = emit
         agent.team.policy = self.policy

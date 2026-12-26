@@ -22,6 +22,8 @@ from ..action.monthly_action import MonthlyAction, monthly_prompt, reference_sql
 from ..action.payloads import ClarifyInput, MonthlyInput, RenderInput, SQLInput, VerifyInput
 from ..action.results import ClarifyResult, MonthlyResult, QueryResult, RenderResult, ReviewDecision
 from ..action.verify_action import VerifyAction
+from ..resource.stats import ResourceStats
+from ..resource.probe import ProbeResource
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
 from ..resource.base import QueryDenied
@@ -60,7 +62,8 @@ class AgentTeam:
         """每轮重新绑定计数与时钟，保留会话传入的批次 Policy 和同轮缓存。"""
         self.executor = ActionExecutor(self.pipeline)
         self.sql = self.agent.action.bind(state=self.state, span=self.span, clock=self.clock)
-        self.verify = VerifyAction(self.state, self.policy, span=self.span, clock=self.clock)
+        probe = getattr(self, "probe_resource", None) or ProbeResource(getattr(self.sql.resource, "policy", None))
+        self.verify = VerifyAction(self.state, self.policy, span=self.span, clock=self.clock, resource=probe)
         self.clarify = ClarifyAction()
         self.monthly = MonthlyAction()
         self.executor.register(self.sql, SQLInput, QueryResult)
@@ -88,6 +91,10 @@ class AgentTeam:
         """候选和参考查询共享权限预检与观察者，返回单次执行结果。"""
         def on_denied(exc):
             # 权限预检拒绝也需通知页面，不进入底层资源或缓存。
+            stats = self.state.resource_stats.setdefault("business_db", ResourceStats())
+            self.sql_precheck_denied += 1
+            stats.requests += 1
+            stats.precheck_denied += 1
             output = ActionOutput.denied(str(exc))
             if self.sql.observer:
                 self.sql.observer(payload.sql.strip(), output, False)
@@ -138,6 +145,7 @@ class AgentTeam:
     def run(self, request):
         """接收一轮提问。重试只替换生成请求，不追加新的用户消息。"""
         self.state = RunState()
+        self.sql_precheck_denied = 0
         self._bind_actions()
         self.pipeline.reset()
         memory, ctx = self.agent.memory, self.context
@@ -203,6 +211,7 @@ class AgentTeam:
                 raise
             finally:
                 root.update(
+                    sql_precheck_denied=self.sql_precheck_denied,
                     run_stage=self.state.stage,
                     warning=bool(self.state.decision and self.state.decision.verdict == "error"),
                     revised_unverified=bool(self.state.stop_reason == "SUCCESS" and self.state.decision

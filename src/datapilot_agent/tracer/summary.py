@@ -1,8 +1,11 @@
 """对单条调用链的已脱敏 Span 作纯内存汇总，在线写入和离线回放共用。"""
 from typing import TypedDict
+from dataclasses import asdict
+from ..resource.stats import ResourceStats
 
 
 class TraceSummary(TypedDict):
+    resources: dict[str, dict]
     schema_version: str
     trace_id: str | None
     conv_id: str | None
@@ -112,7 +115,21 @@ def build_summary(spans: list[dict]) -> TraceSummary:
         warnings.add("PROBE_ERROR")
     if any(r.get("revised_unverified") is True for r in spans):
         warnings.add("REVISED_UNVERIFIED")
+    resources = {}
+    zero = asdict(ResourceStats())
+    for row in spans:
+        name = row.get("resource_name")
+        if name in ("business_db", "probe_db", "date_tools"):
+            counts = resources.setdefault(name, zero.copy())
+            for field in zero:
+                counts[field] += row.get("resource_" + field) or 0
+        # 预检在进入 SQLAction 之前被拒绝，只能由请求记录提供。
+        if row.get("sql_precheck_denied"):
+            counts = resources.setdefault("business_db", zero.copy())
+            for field in ("requests", "precheck_denied"):
+                counts[field] += row["sql_precheck_denied"]
     return TraceSummary(
+        resources=resources,
         schema_version=root.get("schema_version", "1"),
         trace_id=root.get("trace_id"), conv_id=root.get("conv_id"),
         root_request_id=root.get("root_request_id") or root.get("request_id"),

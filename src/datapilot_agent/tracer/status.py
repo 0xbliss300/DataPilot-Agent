@@ -3,7 +3,7 @@ from enum import StrEnum
 
 import httpx
 
-from ..resource.base import QueryDenied, QueryError
+from ..resource.errors import ResourceDenied, QueryError
 
 
 class TraceStatus(StrEnum):
@@ -26,6 +26,7 @@ class TraceStage(StrEnum):
     PLANNER_VALIDATE = "planner.validate"
     PLANNER_CHECK = "planner.check"
     PLANNER_REPLAN = "planner.replan"
+    TOOL_INVOKE = "tool.invoke"
     TOOL_QUERY_SALES = "tool.query_sales"
     TOOL_COMPARE_MONTHS = "tool.compare_months"
     SQL_REQUEST = "sql.request"
@@ -99,12 +100,12 @@ _GROUPS = {
     ErrorCategory.MODEL.value: "MODEL_MISMATCH MODEL_UNAVAILABLE INVALID_RESPONSE TRUNCATED",
     ErrorCategory.NETWORK.value: "NETWORK_ERROR HTTP_ERROR CONNECTION_ERROR",
     ErrorCategory.SQL.value: "UNKNOWN_COLUMN SQL_ERROR",
-    ErrorCategory.PERMISSION.value: "DENIED",
+    ErrorCategory.PERMISSION.value: "DENIED TOOL_NOT_ALLOWED",
     ErrorCategory.BUDGET.value: "BUDGET_EXHAUSTED",
     ErrorCategory.TIMEOUT.value: "TIMEOUT",
     ErrorCategory.VERIFICATION.value: ("PROBE_ERROR DUPLICATED_ORDER_AMOUNT NET_SALES_MISMATCH COLUMN_COUNT "
                                        "INVALID_PLAN INVALID_ROWS METRIC_MISMATCH INVALID_STRATEGY"),
-    ErrorCategory.RESOURCE.value: "QUERY_LIMIT RESOURCE_ERROR",
+    ErrorCategory.RESOURCE.value: "QUERY_LIMIT RESOURCE_ERROR TOOL_ERROR",
     ErrorCategory.INTERNAL.value: "RUNTIME_ERROR INTERNAL_ERROR INVALID_INPUT REPEATED_ERROR",
 }
 CATEGORIES = {code: category for category, codes in _GROUPS.items() for code in codes.split()}
@@ -129,8 +130,8 @@ def normalize_status(event, exc):
         code = None
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         status, code = "failed", "TIMEOUT"
-    elif status == "denied" or code == "DENIED" or isinstance(exc, (PermissionError, QueryDenied)):
-        status, code = "denied", "DENIED"
+    elif status == "denied" or code == "DENIED" or isinstance(exc, (PermissionError, ResourceDenied)):
+        status, code = "denied", code if code in ("TOOL_NOT_ALLOWED", "INVALID_INPUT") else "DENIED"
     elif exc is not None and stage in ("probe.build", "probe.execute"):
         status, code = "failed", "PROBE_ERROR"
     elif exc is not None and type(exc_code := _as_str(getattr(exc, "code", None))) is str and exc_code in ERROR_CODES:

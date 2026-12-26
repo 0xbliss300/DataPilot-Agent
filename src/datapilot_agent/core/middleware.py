@@ -19,6 +19,7 @@ from .sql_precheck import is_denied_question, precheck_sql
 from ..action.payloads import ClarifyInput, SQLInput, VerifyInput
 from ..resource.base import QueryDenied
 from ..resource.schema import SchemaResource
+from ..action.tool_action import ToolInput
 
 ALLOWED_ACTIONS = frozenset({
     "clarify",
@@ -29,10 +30,11 @@ ALLOWED_ACTIONS = frozenset({
     "tool.query_sales",
     "tool.compare_months",
     "tool.plan_monthly",
+    "tool.invoke",
 })
 
 # 限制包含敏感文本的参数只能走对应的权限检查，避免借渲染等动作跳过预检。
-_GUARDED_INPUTS = {SQLInput: "sql", VerifyInput: "verify", ClarifyInput: "clarify"}
+_GUARDED_INPUTS = {ToolInput: "tool.invoke", SQLInput: "sql", VerifyInput: "verify", ClarifyInput: "clarify"}
 
 
 @dataclass(frozen=True)
@@ -267,7 +269,8 @@ class PermissionGuardMiddleware(AgentMiddleware):
 
     priority: int = 40
 
-    def __init__(self, *, allowed_actions=ALLOWED_ACTIONS, allowed_tables=None):
+    def __init__(self, *, allowed_actions=ALLOWED_ACTIONS, allowed_tables=None, policy=None):
+        self.policy = policy
         self.allowed_actions = frozenset(allowed_actions)
         self.allowed_tables = frozenset(
             SchemaResource.columns if allowed_tables is None else allowed_tables
@@ -284,7 +287,11 @@ class PermissionGuardMiddleware(AgentMiddleware):
             sql = payload.sql if guarded_action else payload
             if type(sql) is not str:
                 raise QueryDenied("SQL 动作参数类型错误")
-            precheck_sql(sql, allowed_tables=self.allowed_tables)
+            tables = self.allowed_tables
+            if self.policy is not None:
+                tables = tables & self.policy.allowed_tables
+            precheck_sql(sql, allowed_tables=tables,
+                         allowed_functions=self.policy.allowed_functions if self.policy else None)
         if action in ("clarify", "tool.query_sales", "tool.compare_months"):
             if guarded_action == "clarify":
                 payload = payload.question

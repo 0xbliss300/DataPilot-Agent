@@ -51,6 +51,7 @@ class SpyResource:
     """包装真实 SQLiteResource，独立统计资源入口调用次数与收到的超时上限。"""
 
     def __init__(self, inner: SQLiteResource, *, on_execute=None):
+        self.info = inner.info
         self.inner = inner
         self.timeout_seconds = inner.timeout_seconds
         self.max_rows = inner.max_rows
@@ -62,12 +63,12 @@ class SpyResource:
     def executions(self):
         return self.inner.executions
 
-    def execute(self, sql, *, timeout_seconds=None):
+    def execute(self, sql, *, timeout_seconds, max_rows):
         self.calls += 1
         self.timeouts.append(timeout_seconds)
         if self.on_execute:
             self.on_execute(sql, timeout_seconds)
-        return self.inner.execute(sql, timeout_seconds=timeout_seconds)
+        return self.inner.execute(sql, timeout_seconds=timeout_seconds, max_rows=max_rows)
 
 
 class HookRecorder(AgentMiddleware):

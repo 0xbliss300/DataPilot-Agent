@@ -1,5 +1,6 @@
 """单次请求可变运行状态。严禁跨题复用。"""
 from dataclasses import dataclass, field
+from ..resource.stats import ResourceStats
 from ..action.verify_action import ReviewDecision
 
 
@@ -19,6 +20,8 @@ class RunState:
     stop_reason: str = ""
     monthly_source: str = ""
     seen_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)
+
+    resource_stats: dict[str, ResourceStats] = field(default_factory=dict)
 
     @property
     def probe_executions(self) -> int:

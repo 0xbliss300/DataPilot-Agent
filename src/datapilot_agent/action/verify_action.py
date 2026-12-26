@@ -13,7 +13,8 @@ from ..verification.risk import Risk, score
 class VerifyAction:
     name = "verify"
 
-    def __init__(self, state, policy, *, span=None, clock=None):
+    def __init__(self, state, policy, *, span=None, clock=None, resource=None):
+        self.resource = resource
         self.state, self.policy = state, policy
         self.span, self.clock = span, clock
 
@@ -44,7 +45,7 @@ class VerifyAction:
             if not triggered:
                 return ActionOutput.success(ReviewDecision("skipped", risk))
         try:
-            code = probe.check(sql, start, state, span=span, context=context, clock=clock)
+            code = probe.check(sql, start, state, span=span, context=context, clock=clock, resource=self.resource)
         except TimeoutError:
             raise
         except (sqlite3.Error, ValueError, OverflowError):

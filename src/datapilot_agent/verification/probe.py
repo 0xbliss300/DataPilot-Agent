@@ -1,13 +1,13 @@
 """单月净销售额的合成反例。只接受演示库已知口径。"""
 from datetime import date, timedelta
 import re
-import sqlite3
 from contextlib import nullcontext
 
 from ..core.middleware import stage_budget
 
 from ..resource.schema import SchemaResource
-from ..resource.sqlite_db import SQLiteResource
+from ..resource.probe import ProbeResource, Snapshot
+from ..resource.stats import operation
 
 
 def applicable_month(request, result):
@@ -18,7 +18,7 @@ def applicable_month(request, result):
 def applicability(request, result):
     """返回月初和不适用原因，不把原始问题、结果值写入原因。"""
     if (request.dialect != "sqlite" or set(request.schema) != set(SchemaResource.tables())
-            or request.rules not in (list(SchemaResource.rules), ["按下单月", "订单均已支付", "减去所有成功退款", "单位为分"])):
+            or request.rules not in (SchemaResource().prompt_rules("schema-v2"), list(SchemaResource.rules), ["按下单月", "订单均已支付", "减去所有成功退款", "单位为分"])):
         return None, "UNSUPPORTED_SCHEMA"
     if not result.rows:
         return None, "EMPTY_RESULT"
@@ -32,30 +32,7 @@ def applicability(request, result):
     return None, "UNSUPPORTED_METRIC"
 
 
-class Snapshot(SQLiteResource):
-    """复用生产查询限制，连接仅在一次候选执行期间存在。"""
-    def __init__(self, orders, refunds, *, timeout_seconds=2):
-        self.orders = orders
-        self.refunds = refunds
-        self.timeout_seconds = timeout_seconds
-        self.executions = 0
-
-    def _connect(self, timeout=None):
-        db = sqlite3.connect(":memory:")
-        try:
-            db.executescript("""
-                CREATE TABLE orders(id INTEGER PRIMARY KEY, day TEXT, paid_cents INTEGER);
-                CREATE TABLE refunds(order_id INTEGER, cents INTEGER);
-            """)
-            db.executemany("INSERT INTO orders VALUES (?,?,?)", self.orders)
-            db.executemany("INSERT INTO refunds VALUES (?,?)", self.refunds)
-            return db
-        except Exception:
-            db.close()
-            raise
-
-
-def check(sql, start, state, *, span=None, context=None, clock=None):
+def check(sql, start, state, *, span=None, context=None, clock=None, resource=None):
     """执行两个快照，返回反例代码。合成金额均为分，不使用业务结果作答案。"""
     with span("probe.build", agent="VerifierAgent") if span else nullcontext():
         end = (start + timedelta(days=32)).replace(day=1)
@@ -64,8 +41,9 @@ def check(sql, start, state, *, span=None, context=None, clock=None):
         # 无退款合计避开 10000，防止内连接丢单与重复累计相互抵消。
         last = (end - timedelta(days=1)).isoformat()
         extra = [(2, last, 6000), (3, last, 6000), (4, end.isoformat(), 7000)]
-        snapshots = (Snapshot(orders, [(1, 1500)]),
-                     Snapshot(orders + extra, [(1, 1000), (1, 500)]))
+        resource = resource or ProbeResource()
+        snapshots = (resource.snapshot(orders, [(1, 1500)]),
+                     resource.snapshot(orders + extra, [(1, 1000), (1, 500)]))
     values = []
     for index, db in enumerate(snapshots, 1):
         if context is not None:
@@ -73,12 +51,12 @@ def check(sql, start, state, *, span=None, context=None, clock=None):
         cm = stage_budget(context, context.sql_timeout, clock) if context is not None else nullcontext()
         trace = span("probe.execute", agent="VerifierAgent", snapshot_index=index,
                      snapshot="A" if index == 1 else "B", executed=False) if span else nullcontext({})
-        with trace as event, cm as timeout:
+        with trace as event, cm as timeout, operation(state, "probe_db", event):
             event.update(stage_timeout=timeout,
                          stage_timeout_ms=None if timeout is None else round(timeout * 1000, 3),
                          executed=True)
             state.probe_calls += 1
-            rows = (db.execute(sql) if timeout is None else db.execute(sql, timeout_seconds=timeout)).rows
+            rows = (db.execute(sql) if timeout is None else db.execute(sql, timeout_seconds=timeout, max_rows=db.max_rows)).rows
         if len(rows) != 1 or (rows[0][0] is not None and type(rows[0][0]) is not int):
             return "not_applicable"
         values.append(rows[0][0])
