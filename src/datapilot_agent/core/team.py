@@ -22,6 +22,7 @@ from ..action.monthly_action import MonthlyAction, monthly_prompt, reference_sql
 from ..action.payloads import ClarifyInput, MonthlyInput, RenderInput, SQLInput, VerifyInput
 from ..action.results import ClarifyResult, MonthlyResult, QueryResult, RenderResult, ReviewDecision
 from ..action.verify_action import VerifyAction
+from ..resource.schema import SchemaResource
 from ..resource.stats import ResourceStats
 from ..resource.probe import ProbeResource
 from ..agents.clarifier import ClarifierAgent
@@ -35,6 +36,7 @@ class AgentTeam:
         self.agent = analyst
         self.context = analyst.context
         self.emit = None
+        self.release_execution = False
         self.policy = Policy(config=self.context.verification)
         self.item_id = None
         self.clock = clock or monotonic
@@ -96,6 +98,7 @@ class AgentTeam:
             stats.requests += 1
             stats.precheck_denied += 1
             output = ActionOutput.denied(str(exc))
+            self.sql.execution.record(self.context, payload, "denied", error_code="DENIED")
             if self.sql.observer:
                 self.sql.observer(payload.sql.strip(), output, False)
             return output
@@ -109,21 +112,26 @@ class AgentTeam:
 
     def compare_monthly(self, plan: ClarifyResult, candidate: QueryResult | None) -> str:
         """用同一只读入口取得参考值，候选缺失时仍需核对。参考查询失败直接终止。"""
+        metric = plan.state.metric if plan.state else "净销售额"
+        display = plan.state.display_unit if plan.state else ""
         months = plan.target, plan.baseline, plan.unit
         self.state.stage = "EXECUTE"
-        reference = self.execute_sql(SQLInput(reference_sql(*months), self.state.candidate_id, "reference"))
+        reference = self.execute_sql(SQLInput(reference_sql(*months, metric), self.state.candidate_id, "reference"))
         if reference.status != "success":
             self.state.stop_reason = reference.error_code
             raise QueryDenied(reference.message) if reference.status == "denied" else ValueError(reference.message)
         self.state.stage = "VERIFY"
         with self.span("monthly.verify", agent="VerifierAgent") as event:
-            payload = MonthlyInput(*months, candidate, reference.data)
+            source = plan.state.source("unit") if plan.state else None
+            default_unit = source is not None and (source.original_kind or source.kind) == "default"
+            payload = MonthlyInput(*months, candidate, reference.data, metric, display, default_unit)
             result = self._run_action(self.monthly, payload).data
             self.state.monthly_source = result.source
             event.update(monthly_source=result.source, approved=result.source == "model",
                          reason="UNAVAILABLE" if candidate is None else
                          "MATCH" if result.source == "model" else "MISMATCH")
-        return self._render(RenderInput(result.result, unit=plan.unit, summary=result.summary))
+        return self._render(RenderInput(result.result, unit=plan.unit, summary=result.summary,
+                                        metric=metric, display_unit=display))
 
     @contextmanager
     def span(self, stage, **meta):
@@ -142,6 +150,57 @@ class AgentTeam:
                     event["error_code"] = code
                 raise
 
+    def _resolve(self, request, turn):
+        """解析时仅传入授权元数据。追踪保留字段名，不记录其值或模型输入。"""
+        ctx = self.context
+        schema = getattr(self.agent.action.resource, "schema", None)
+        with self.span("memory.resolve", turn=turn) as event:
+            outcome = ClarifierAgent.resolve(
+                self._run_action, self.clarify, self.agent.memory, ctx.conv_id, request.question,
+                turn=turn, reference_date=ctx.reference_date, timezone=ctx.timezone,
+                allowed_columns=schema.allowed_columns() if schema else None,
+                permission_version=ctx.permission_version,
+            )
+            event["status"] = outcome.status.value
+            plan = outcome.data
+            if plan:
+                if plan.missing_fields:
+                    event["missing_fields"] = plan.missing_fields
+                state = plan.pending.state if plan.pending else plan.state
+                if state:
+                    with self.span("memory.merge", turn=turn) as merge:
+                        for kind in ("explicit", "inherited", "derived"):
+                            merge[kind + "_fields"] = [s.field for s in state.sources if s.kind == kind]
+        return outcome
+
+    def _finish(self, request, plan, reply, turn):
+        """仅根请求写入完整问答。子查询的候选条件由主请求决定是否提交。"""
+        ctx, memory = self.context, self.agent.memory
+        self._check_budget()
+        if ctx.parent_request_id is not None:
+            return reply
+        if plan and plan.pending:
+            with self.span("memory.pending", turn=turn, missing_fields=plan.pending.missing_fields):
+                memory.business.save_pending(ctx.conv_id, plan.pending)
+        elif plan and (plan.intent == "cancel" or (plan.cancel_pending and self.state.stop_reason != "SUCCESS")):
+            with self.span("memory.cancel", turn=turn):
+                memory.business.cancel_pending(ctx.conv_id)
+        elif self.state.stop_reason == "SUCCESS":
+            with self.span("memory.commit", turn=turn):
+                # 附带额外筛选的单月旧查询只在默认授权下保留模板，结构化状态优先。
+                memory.topics.pop(ctx.conv_id, None)
+                if plan.state is None:
+                    memory.business.clear(ctx.conv_id)
+                    schema = getattr(self.agent.action.resource, "schema", None)
+                    if (schema and schema.allowed_columns() == SchemaResource.columns
+                            and ctx.permission_version == "orders-refunds-v1"):
+                        memory.confirm(ctx.conv_id, plan.resolved_question)
+                else:
+                    memory.business.commit(ctx.conv_id, plan.state)
+        memory.conversation.append(ctx.conv_id, request.question, reply.content,
+                                   self.state.stop_reason, local=True, request_id=ctx.request_id)
+        return reply
+
     def run(self, request):
         """接收一轮提问。重试只替换生成请求，不追加新的用户消息。"""
         self.state = RunState()
@@ -149,7 +208,8 @@ class AgentTeam:
         self._bind_actions()
         self.pipeline.reset()
         memory, ctx = self.agent.memory, self.context
-        history = memory.history[ctx.conv_id]
+        turn = memory.conversation.next_turn(ctx.conv_id)
+        self.state.seen_failures = memory.execution.failures(ctx)
         root_stage = "sql.request" if self._is_nested() else "request"
         with self.span(root_stage, agent="AgentTeam") as root:
             db = self.agent.action.resource
@@ -165,13 +225,9 @@ class AgentTeam:
                 self._check_bindings()
                 if request.attempt != 1 or not request.question.strip():
                     raise ValueError("请输入有效的首轮问题")
-                history.append(AgentMessage("user", request.question))
-                del history[:-39]
                 self.state.stage = "RESOLVE"
                 with self.span("resolve", agent="ClarifierAgent") as resolution:
-                    outcome = ClarifierAgent.resolve(
-                        self._run_action, self.clarify, memory, ctx.conv_id, request.question,
-                    )
+                    outcome = self._resolve(request, turn)
                     plan = outcome.data
                     code = "MONTHLY" if plan and plan.intent == "monthly" else outcome.error_code
                     if self.emit:
@@ -182,24 +238,26 @@ class AgentTeam:
                         self.state.stage = "DENIED"
                         self.state.stop_reason = code
                         raise QueryDenied(outcome.message)
+                    if plan and plan.intent == "cancel":
+                        self.state.stage = "DONE"
+                        self.state.stop_reason = "CANCELLED"
+                        reply = AgentMessage("analyst", outcome.message or "已取消待补充的问题。")
+                        return self._finish(request, plan, reply, turn)
                     if outcome.status in ("unsupported", "need_clarification"):
                         self.state.stage = "WAIT_USER" if outcome.status == "need_clarification" else "DONE"
                         self.state.stop_reason = "MISSING_TOPIC" if plan and plan.intent == "missing_topic" else code
                         resolution["status"] = root["status"] = outcome.status.value
                         reply = AgentMessage("analyst", outcome.message)
-                        history.append(reply)
-                        return reply
+                        return self._finish(request, plan, reply, turn)
+                self.state.business_state = plan.state
                 question = plan.resolved_question
                 if plan.intent == "monthly":
                     reply = self._monthly_reply(request, plan)
                 else:
                     reply = self._generate(replace(request, question=question))
-                self._check_budget()
-                memory.confirm(ctx.conv_id, question)
                 self.state.stage = "DONE"
                 self.state.stop_reason = "SUCCESS"
-                history.append(reply)
-                return reply
+                return self._finish(request, plan, reply, turn)
             except Exception as exc:
                 code = self._classify_error(self.state.stage, exc)
                 if code not in ("TIMEOUT", "DENIED"):
@@ -208,6 +266,9 @@ class AgentTeam:
                 self.state.stage = "DENIED" if code == "DENIED" else "FAILED"
                 root["status"] = "denied" if code == "DENIED" else "failed"
                 root["error_code"] = code
+                if ctx.parent_request_id is None:
+                    memory.conversation.append(ctx.conv_id, request.question, "", code,
+                                               local=True, request_id=ctx.request_id)
                 raise
             finally:
                 root.update(
@@ -223,6 +284,9 @@ class AgentTeam:
                     cache_hits=self.state.cache_hits,
                     stop_reason=self.state.stop_reason,
                 )
+                if self.release_execution and ctx.parent_request_id is None:
+                    with self.span("memory.release", turn=turn):
+                        memory.release(ctx)
                 self.state.seen_failures.clear()
                 self.pipeline.reset()
 
@@ -230,7 +294,8 @@ class AgentTeam:
         with self.span("monthly", agent="AgentTeam"):
             candidate = None
             try:
-                prompt = monthly_prompt(plan.target, plan.baseline, plan.unit)
+                prompt = monthly_prompt(plan.target, plan.baseline, plan.unit,
+                                        plan.state.metric if plan.state else "净销售额")
                 candidate = self._generate(replace(request, question=prompt), raw=True)
             except TimeoutError:
                 raise
@@ -329,7 +394,13 @@ class AgentTeam:
                             review = AgentReviewInfo(False, decision.code)
                             hint = decision.hint
                     if review.approved:
-                        content = self._render(RenderInput(output.data, warnings=warnings))
+                        business = state.business_state
+                        content = self._render(RenderInput(
+                            output.data, warnings=warnings,
+                            metric=business.metric if business and business.target else "",
+                            display_unit=business.display_unit if business else "",
+                            dimensions=business.dimensions if business else (),
+                        ))
                         return AgentMessage("analyst", content, review)
                 elif output.retryable:
                     review = AgentReviewInfo(False, output.error_code)

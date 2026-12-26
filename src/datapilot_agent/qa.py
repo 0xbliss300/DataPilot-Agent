@@ -1,5 +1,6 @@
 """单题与交互会话共用的请求装配入口。"""
 from dataclasses import replace
+from datetime import datetime
 import os
 from time import monotonic
 from uuid import uuid4
@@ -17,6 +18,7 @@ from .core.context import AgentContext
 from .core.middleware import BudgetGuardMiddleware, TracingMiddleware, PermissionGuardMiddleware
 from .llm.contracts import GenerateSQLRequest
 from .memory.session_memory import AgentMemory
+from .memory.temporal import business_zone
 from .resource.schema import SchemaResource
 from .resource import ResourceRegistry, ResourceType
 from .resource.probe import ProbeResource
@@ -60,7 +62,12 @@ class ChatSession:
         llm_timeout=None,
         prompt_version=None,
         clock=None,
+        reference_date=None,
+        timezone="Asia/Shanghai",
     ):
+        self.reference_date = reference_date
+        business_zone(timezone)
+        self.timezone = timezone
         self.client = client
         # 注册表不交给角色。业务查询、合成验证和本地工具分别注入。
         registry = ResourceRegistry()
@@ -121,7 +128,7 @@ class ChatSession:
                 f"sql_timeout={self.execution.sql_timeout}s max_rows={self.execution.max_rows}")
 
     def root_context(self, *, request_id=None, deadline=None, model=None, agent_name="sql_analyst",
-                     request_timeout=None, clock=None, budget=None):
+                     request_timeout=None, clock=None, budget=None, reference_date=None, timezone=None):
         """按单调时钟建立一轮快照。显式绝对截止时间只能缩短本轮预算。"""
         timeout = self.request_timeout if request_timeout is None else request_timeout
         if self.request_timeout is not None and timeout is not None:
@@ -131,11 +138,17 @@ class ChatSession:
         elif (deadline is not None or (timeout is not None and
                                        (budget.deadline is None or budget.deadline > budget.started_at + timeout))):
             raise ValueError("传入的总预算与会话限制冲突")
+        # 用户提问跨越零点时，所有子任务依旧使用入场时的同一个自然日。
+        timezone = self.timezone if timezone is None else timezone
+        reference_date = self.reference_date if reference_date is None else reference_date
+        if reference_date is None:
+            reference_date = datetime.now(business_zone(timezone)).date()
         return AgentContext(
             self.conv_id, uuid4().hex if request_id is None else request_id,
             model=model or self.model, execution=self.execution, verification=self.policy.config,
             budget=budget,
             agent_name=agent_name,
+            reference_date=reference_date, timezone=timezone,
         )
 
     def invoke_tool(self, name, arguments, *, deadline=None):
@@ -212,13 +225,18 @@ class ChatSession:
         agent.team.probe_resource = self.probe_resource
         agent.team.clock = clock
         agent.team.emit = emit
+        agent.team.release_execution = True
         agent.team.policy = self.policy
         agent.team.item_id = request.request_id if item_id is None else item_id
         try:
             return UserProxyAgent(agent).receive(request).content
         finally:
             self.last_state = agent.team.state
-            self.memory.release(context)
+            # 独立调用的子上下文没有外层主请求负责回收，只保留活动根下的共享数据。
+            if context.parent_request_id is None or not self.tracer.active:
+                self.memory.execution.release(context, standalone=True)
+                if turn_cache is not None:
+                    agent.action.execution.release(context, standalone=True)
 
 
 def ask(question, client, resource):

@@ -31,6 +31,12 @@ class TraceStage(StrEnum):
     TOOL_COMPARE_MONTHS = "tool.compare_months"
     SQL_REQUEST = "sql.request"
     RESOLVE = "resolve"
+    MEMORY_RESOLVE = "memory.resolve"
+    MEMORY_MERGE = "memory.merge"
+    MEMORY_PENDING = "memory.pending"
+    MEMORY_CANCEL = "memory.cancel"
+    MEMORY_COMMIT = "memory.commit"
+    MEMORY_RELEASE = "memory.release"
     MONTHLY = "monthly"
     MONTHLY_VERIFY = "monthly.verify"
     ATTEMPT = "attempt"
@@ -110,7 +116,7 @@ _GROUPS = {
 }
 CATEGORIES = {code: category for category, codes in _GROUPS.items() for code in codes.split()}
 ERROR_CODES = frozenset(CATEGORIES)
-STOP_REASONS = ERROR_CODES | {"SUCCESS", "CLARIFY", "MISSING_TOPIC", "UNSUPPORTED"}
+STOP_REASONS = ERROR_CODES | {"SUCCESS", "CLARIFY", "MISSING_TOPIC", "UNSUPPORTED", "CANCELLED"}
 
 
 def _as_str(value):

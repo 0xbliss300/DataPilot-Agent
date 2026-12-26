@@ -1,7 +1,9 @@
 """不可变请求上下文。旧构造参数只在入口转换一次，运行时由冻结配置提供属性。"""
 from dataclasses import asdict, dataclass, replace
+from datetime import date
 from uuid import uuid4
 
+from ..memory.temporal import business_zone
 from .budget import TimeBudget
 from .config import ExecutionConfig, ModelConfig, VerificationConfig
 
@@ -20,6 +22,8 @@ class AgentContext:
     source: str
     snapshot_id: str
     permission_version: str
+    reference_date: date | None
+    timezone: str
 
     def __init__(
         self, conv_id, request_id, model_version=None, max_attempts=None, source=None,
@@ -27,7 +31,7 @@ class AgentContext:
         dialect=None, prompt_version=None, strategy=None, risk_threshold=None,
         sql_timeout=None, max_rows=None, llm_timeout=None, deadline=None, *,
         root_request_id=None, parent_request_id=None, agent_name="sql_analyst",
-        model=None, execution=None, verification=None, budget=None,
+        model=None, execution=None, verification=None, budget=None, reference_date=None, timezone="Asia/Shanghai",
     ):
         # 拒绝同时提供两套配置，防止旧限制被新配置静默覆盖。
         if model is not None and any(x is not None for x in (model_version, provider, prompt_version, llm_timeout)):
@@ -61,12 +65,16 @@ class AgentContext:
         source = model.provider if source is None else source
         for key, value in dict(conv_id=conv_id, request_id=request_id, root_request_id=root_request_id,
                                agent_name=agent_name, source=source, snapshot_id=snapshot_id,
-                               permission_version=permission_version).items():
+                               permission_version=permission_version, timezone=timezone).items():
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{key} 不能为空")
             object.__setattr__(self, key, value)
         if parent_request_id is not None and (not isinstance(parent_request_id, str) or not parent_request_id.strip()):
             raise ValueError("parent_request_id 不能为空")
+        if reference_date is not None and not isinstance(reference_date, date):
+            raise ValueError("参考日期必须为 date")
+        business_zone(timezone)
+        object.__setattr__(self, "reference_date", reference_date)
         object.__setattr__(self, "parent_request_id", parent_request_id)
         object.__setattr__(self, "model", model)
         object.__setattr__(self, "execution", execution)

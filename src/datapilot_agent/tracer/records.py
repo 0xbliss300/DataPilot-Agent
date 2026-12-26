@@ -8,7 +8,7 @@ from .status import CATEGORIES, STATUSES, STOP_REASONS, SkipReason, TraceStage, 
 SCHEMA_VERSION = "2"
 _BOOL = set("""ok cache_hit model_verified read_only executed triggered eligible completed selected
               counterexample warning revised_unverified approved""".split())
-_COUNT = set("""attempt input_tokens output_tokens max_attempts max_rows main_calls replans tool_calls
+_COUNT = set("""turn attempt input_tokens output_tokens max_attempts max_rows main_calls replans tool_calls
                llm_calls sql_calls probe_calls cache_hits snapshot_index seed row_count sql_precheck_denied
                resource_requests resource_driver_calls resource_handler_calls resource_successes
                resource_execution_denied resource_timeouts resource_errors resource_cache_hits
@@ -41,7 +41,10 @@ _ENUM = {
     "rule": {"NET_SALES", "DUPLICATED_ORDER_AMOUNT", "NET_SALES_MISMATCH"},
     "replan_strategy": {"RANGE", "SPLIT"},
 }
-_LIST = {"tags": {"refund_fanout", "nullable_side_filtered", "distinct_amount", "inclusive_month_end"},
+_MEMORY_FIELDS = frozenset("""metric target baseline comparison dimensions refund_basis unit display_unit
+                              storage_unit year month baseline_month confirmed_topic""".split())
+_LIST = {**{key: _MEMORY_FIELDS for key in ("explicit_fields", "inherited_fields", "derived_fields", "missing_fields")},
+         "tags": {"refund_fanout", "nullable_side_filtered", "distinct_amount", "inclusive_month_end"},
          "warning_codes": {"PROBE_ERROR", "REVISED_UNVERIFIED"}}
 _UTC = {"started_at", "ended_at"}
 ALLOWED_FIELDS = frozenset(_BOOL | _COUNT | _NUM | _RATIO | _LABEL | _ENUM.keys() | _LIST.keys() | _UTC)

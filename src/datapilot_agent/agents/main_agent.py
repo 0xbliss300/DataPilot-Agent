@@ -5,6 +5,7 @@ import json
 import re
 from time import monotonic, perf_counter
 
+from ..action.clarify_action import ClarifyAction
 from ..core.agent import Agent
 from ..core.errors import AgentError, BudgetExhaustedError
 from ..core.middleware import (
@@ -43,17 +44,17 @@ class SalesTool(Agent):
         self.budget = budget
         self.parent = parent
         self.model = model or session.model
-        self.cache = {} if cache is None else cache
+        self.cache = cache
         self.warning = self.revised_unverified = False
         self.clock = clock or session.clock
 
-    def receive(self, question):
+    def receive(self, question, *, root_context=None):
         start = perf_counter()
         attempts = []
         table = None
         candidate_rows = None
         tool_name = "compare_months" if question.endswith("订单退款净销售额汇总") else "query_sales"
-        context = (self.parent.child("sql_analyst", model=self.model) if self.parent else
+        context = root_context or (self.parent.child("sql_analyst", model=self.model) if self.parent else
                    self.session.root_context(deadline=self.deadline, budget=self.budget, clock=self.clock))
         self.emit(tool_name, question)
 
@@ -95,7 +96,7 @@ class SalesTool(Agent):
                     emit=progress,
                     context=context, clock=self.clock,
                 )
-                if table:
+                if table and root_context is None:
                     # 一般查询只显示表格外的复查警告，月度核对保留计算结论。
                     decision = self.session.last_state.decision
                     warning = decision and decision.verdict == "error"
@@ -173,13 +174,35 @@ class MainAgent(Agent):
         prompt_version=None,
     ):
         self.client, self.session = client, session
-        self.history = []
         self.request_timeout = request_timeout
         self.llm_timeout = session.llm_timeout if llm_timeout is None else llm_timeout
         self.clock = clock or getattr(session, "clock", None) or monotonic
         self.prompt_version = getattr(client, "prompt_version", "main-v1") if prompt_version is None else prompt_version
         self.model = ModelConfig(getattr(client, "provider", "openai"), getattr(client, "model", "unknown"),
                                  self.prompt_version, self.llm_timeout)
+
+    @property
+    def history(self):
+        """按当前会话动态读取，重置后不会继续发送旧对话。"""
+        return self.session.memory.conversation.messages(self.session.conv_id)
+
+    def _resolve(self, context, question, turn):
+        """只读判断是否已有确定性追问，持久化仍由最终执行的根请求负责。"""
+        return ClarifierAgent.resolve(
+            lambda action, payload: action.run(context, payload),
+            ClarifyAction(), self.session.memory, context.conv_id, question,
+            turn=turn, reference_date=context.reference_date, timezone=context.timezone,
+            allowed_columns=self.session.schema.allowed_columns(), permission_version=context.permission_version,
+        )
+
+    def _direct(self, context, question, emit):
+        """明确的补充条件交由单轮业务链路执行，沿用同一预算和原始用户问题。"""
+        tool = SalesTool(self.session, emit, budget=context.budget, clock=self.clock)
+        model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
+        direct = replace(context, model=model, agent_name="sql_analyst", source=model.provider)
+        result = tool.receive(question, root_context=direct)
+        return dict(reply=result["reply"], tools=[result] if result["calls"] else [], main_calls=0,
+                    calls=result["calls"], executions=result["executions"])
 
     def receive(self, request):
         """接收问题和事件回调，至多四次查数委派，最后一轮禁止继续调用工具。"""
@@ -189,7 +212,15 @@ class MainAgent(Agent):
             clock=self.clock, budget=budget,
         )
         sql_model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
-        denied = ClarifierAgent.denied(question)
+        memory = self.session.memory
+        turn = memory.conversation.next_turn(context.conv_id)
+        outcome = self._resolve(context, question, turn)
+        resolved = outcome.data
+        denied = outcome.status == "denied"
+        if outcome.status in ("need_clarification", "unsupported") or (
+                resolved and (resolved.intent == "cancel"
+                              or (resolved.state and resolved.state.is_followup))):
+            return self._direct(context, question, emit)
         pipeline = MiddlewarePipeline([
             TracingMiddleware(self.session.tracer),
             BudgetGuardMiddleware(clock=self.clock, max_tool_calls=4),
@@ -216,6 +247,7 @@ class MainAgent(Agent):
                     probe_calls=0,
                     cache_hits=0,
                 )
+                memory.conversation.append(context.conv_id, question, "", "DENIED", request_id=context.request_id)
                 return dict(reply="仅允许查询已授权的订单和退款字段。", tools=[], main_calls=0,
                             calls=0, executions=0)
 
@@ -230,6 +262,7 @@ class MainAgent(Agent):
             count = 0
             replans = 0
             completed = False
+            planned = False
             stop_reason = ""
             try:
                 while True:
@@ -248,6 +281,7 @@ class MainAgent(Agent):
                         finally:
                             count += int(gen["executed"])
                     if len(calls) == 1 and isinstance(calls[0][1], dict):
+                        planned = True
                         plan = context.child("planner", model=replace(context.model, prompt_version="planner-v1"))
                         plan_tool = SalesTool(self.session, emit, parent=plan, model=sql_model,
                                               cache=tool.cache, clock=self.clock)
@@ -323,6 +357,20 @@ class MainAgent(Agent):
                             raise RuntimeError(result["reply"] or "查询未完成")
                         messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(result)))
                 budget_guard.check_budget(context)
+                if completed and results:
+                    # 单条工具可补全根任务。多步规划没有唯一指标时，不继承末尾子查询。
+                    with self.session.tracer.span(context.request_id, "memory.commit",
+                                                  **context.trace_fields(), turn=turn):
+                        memory.topics.pop(context.conv_id, None)
+                        state = resolved.state if resolved else None
+                        if state is None and len(results) == 1 and not planned:
+                            state = self.session.last_state.business_state
+                        if state is None or planned:
+                            memory.business.clear(context.conv_id)
+                        else:
+                            memory.business.commit(context.conv_id, state)
+                elif completed and resolved and resolved.cancel_pending:
+                    memory.business.cancel_pending(context.conv_id)
             except (AgentError, RuntimeError, TimeoutError, ValueError) as exc:
                 completed = False
                 reply = str(exc)
@@ -334,6 +382,9 @@ class MainAgent(Agent):
                 root["error_code"] = stop_reason
                 emit("MainAgent", "本轮停止")
             finally:
+                with self.session.tracer.span(context.request_id, "memory.release",
+                                              **context.trace_fields(), turn=turn):
+                    memory.release(context)
                 pipeline.reset()
                 if not stop_reason:
                     if completed:
@@ -366,9 +417,6 @@ class MainAgent(Agent):
         # 主模型可能省略复查警告，保留已经查得的结果并明确证据边界。
         if completed and any("探针运行失败" in r["reply"] for r in results) and "探针运行失败" not in reply:
             reply += "\n\n探针运行失败，未完成复查。"
-        # 保留需要澄清的上下文，避免下一轮只剩用户补充的时间或单位。
-        if completed or (stop_reason != "TIMEOUT" and results and results[-1]["reason"] in ("CLARIFY", "MISSING_TOPIC")):
-            self.history.extend([dict(role="user", content=question), dict(role="assistant", content=reply)])
-            self.history = self.history[-12:]
+        memory.conversation.append(context.conv_id, question, reply, stop_reason, request_id=context.request_id)
         return dict(reply=reply, tools=results, main_calls=count,
                     calls=sum(r["calls"] for r in results), executions=sum(r["executions"] for r in results))

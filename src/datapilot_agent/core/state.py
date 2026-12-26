@@ -1,5 +1,6 @@
 """单次请求可变运行状态。严禁跨题复用。"""
 from dataclasses import dataclass, field
+from ..memory.types import BusinessState
 from ..resource.stats import ResourceStats
 from ..action.verify_action import ReviewDecision
 
@@ -19,6 +20,7 @@ class RunState:
     cache_hits: int = 0
     stop_reason: str = ""
     monthly_source: str = ""
+    business_state: BusinessState | None = None
     seen_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)
 
     resource_stats: dict[str, ResourceStats] = field(default_factory=dict)

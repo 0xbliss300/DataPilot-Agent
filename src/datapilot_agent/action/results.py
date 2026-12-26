@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal, get_args
 
+from ..memory.types import BusinessState, PendingClarification
 from ..verification.risk import Risk
 from ..resource.types import QueryResult
 
@@ -32,6 +33,9 @@ class ClarifyResult:
     intent: str = "query"
     missing_fields: tuple[str, ...] = ()
     resolved_question: str = ""
+    state: BusinessState | None = None
+    pending: PendingClarification | None = None
+    cancel_pending: bool = False
 
 
 ClarificationDecision = ClarifyResult
@@ -45,9 +49,10 @@ class RenderResult:
 
 @dataclass(frozen=True)
 class MonthlyResult:
-    """金额差以分计，变化率为未乘 100 的比值。缺月或基准非正时不推算变化率。"""
+    """金额差以分计，订单数差以笔计，变化率为未乘 100 的比值。缺月或基准非正时不推算变化率。"""
     result: QueryResult
     source: str
     summary: str
     delta_cents: int | None = None
     change_rate: Decimal | None = None
+    delta_count: int | None = None

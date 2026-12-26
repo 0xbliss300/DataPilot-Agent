@@ -26,12 +26,14 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
 class Conversations:
     """单卡串行请求，最多保留 32 个会话的追问上下文。"""
 
-    def __init__(self, client, db, main_factory=None, *, trace_path=None, request_timeout=None, clock=None, config=None):
+    def __init__(self, client, db, main_factory=None, *, trace_path=None, request_timeout=None, clock=None,
+                 config=None, reference_date=None, timezone="Asia/Shanghai"):
         if client.provider != "local":
             raise ValueError("网页仅使用本地 SQL 模型，请设置 LLM_PROVIDER=local")
         self.client, self.db, self.main_factory = client, db, main_factory
         self.trace_path = trace_path
         self.config = config
+        self.reference_date, self.timezone = reference_date, timezone
         self.request_timeout = (config.request_timeout if config else 120.0) if request_timeout is None else request_timeout
         self.clock = clock or monotonic
         # 未入场请求没有会话，单独保留排队失败记录以便写入失败后重试。
@@ -84,7 +86,7 @@ class Conversations:
                     self.client,
                     SQLiteResource(self.db, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
                     if limits else SQLiteResource(self.db),
-                    config=self.config,
+                    config=self.config, reference_date=self.reference_date, timezone=self.timezone,
                     request_timeout=self.request_timeout,
                     clock=self.clock,
                 )

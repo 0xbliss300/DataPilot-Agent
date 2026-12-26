@@ -1,6 +1,10 @@
-from collections import defaultdict
+"""聚合三类记忆，保留单月模板和旧版读取接口。"""
 from dataclasses import dataclass
 import re
+
+from .business_memory import BusinessMemory
+from .conversation_memory import ConversationMemory
+from .execution_memory import ExecutionMemory
 
 
 @dataclass(frozen=True)
@@ -28,10 +32,14 @@ def resolve_question(topic: MonthTopic | None, question: str) -> str | None:
 
 class AgentMemory:
     def __init__(self):
-        self.history = defaultdict(list)
+        self.conversation = ConversationMemory()
+        self.business = BusinessMemory()
+        self.execution = ExecutionMemory()
         self.topics = {}
-        self.pending_comparison = False
-        self.results = {}
+
+    history = property(lambda self: self.conversation.history)
+    results = property(lambda self: self.execution.results)
+    pending_comparison = property(lambda self: self.business.has_pending)
 
     def resolve(self, conv_id, question):
         """仅处理单月简短追问。缺少前文时返回 None，避免跨会话猜测。"""
@@ -47,6 +55,4 @@ class AgentMemory:
 
     def release(self, context):
         """在线请求完成即释放结果行，保留会话主题和有限历史。"""
-        for key in list(self.results):
-            if key[:2] == (context.conv_id, context.request_id):
-                del self.results[key]
+        self.execution.release(context)

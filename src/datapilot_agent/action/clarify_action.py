@@ -1,4 +1,5 @@
-"""识别演示库意图，仅返回待确认状态，由调用方更新会话。"""
+"""纯澄清动作。只消费本轮输入及只读快照，无权执行查询或更新会话。"""
+from dataclasses import replace
 import re
 
 from .base import ActionOutput
@@ -6,58 +7,95 @@ from .payloads import ClarifyInput
 from .results import ClarifyResult
 from ..core.context import AgentContext
 from ..core.sql_precheck import is_denied_question
-from ..memory.session_memory import resolve_question
+from ..memory.resolver import resolve_business
+from ..memory.session_memory import FOLLOWUP, resolve_question
+from ..memory.types import PendingClarification
+from ..resource.schema import SchemaResource
 
 
-def _monthly(match, unit, question):
-    # 同年省略的年份取目标年，不从跨轮历史中推算。
-    return ActionOutput.success(ClarifyResult(
-        target=f"{int(match[1]):04d}-{int(match[2]):02d}",
-        baseline=f"{int(match[3] or match[1]):04d}-{int(match[4]):02d}",
-        unit=unit, intent="monthly", resolved_question=question,
-    ))
+def _prompt(state, missing):
+    labels = {
+        "metric": "统计指标", "target": "目标月（含年份）", "year": "年份",
+        "baseline": "基准月（上月还是去年同期）", "comparison": "和去年同期还是去年全年比较",
+        "unit": "单位（数量或百分比）" if state.metric == "订单数" else "单位（金额或百分比）",
+    }
+    return "请补充" + "、".join(labels[key] for key in missing) + "。"
+
+
+def _resolved(state, question):
+    target = state.target.start
+    month = f"{target.year}年{target.month}月"
+    if state.baseline:
+        base = state.baseline.start
+        return f"{month}比{base.year}年{base.month}月{state.metric}，按{state.unit}"
+    prefix = {("日期",): "按日统计", ("月份",): "按月统计"}.get(state.dimensions, "")
+    if state.display_unit == "元":
+        return prefix + month + state.metric + "，请返回整数分"
+    if state.is_followup or state.source("target").kind == "derived":
+        return prefix + month + state.metric
+    return question
 
 
 class ClarifyAction:
     name = "clarify"
 
     def run(self, context: AgentContext, payload: ClarifyInput) -> ActionOutput[ClarifyResult]:
-        """按问题和本会话的待确认标记返回意图，权限拒绝优先。"""
+        """按条件返回拒绝、追问、取消或完整计划，未知复杂问题保持原文。"""
         text = re.sub(r"\s+", "", payload.question).rstrip("？?。")
-        pending = payload.pending_comparison
         if is_denied_question(text):
             return ActionOutput.denied("仅允许查询已授权的订单和退款字段。")
         if re.search(r"品类|商品分类|order_items|products", text, re.I):
             return ActionOutput.unsupported("当前演示库缺少商品和订单明细，暂不支持品类分析。")
+        if re.search(r"退款时间|退款日|退款发生|退款月|退款成功日", text):
+            return ActionOutput.unsupported("演示库未记录退款时间，仅支持按下单日归属退款。")
+        cancel = bool(payload.pending)
+        if re.fullmatch(r"取消|算了|不用了|取消澄清|取消查询|取消刚才的问题|换个?话题|不查了|/cancel", text):
+            return ActionOutput.success(ClarifyResult(intent="cancel", cancel_pending=True))
+        if re.fullmatch(r"(?:去年)?全年(?:比较|对比)?", text) and payload.pending and (
+                payload.pending.state.comparison == "去年"):
+            return ActionOutput.unsupported("暂不支持将单月与去年全年比较，可选择去年同期。")
+        topic = re.match(r"^(?:换个?话题|新问题|另问|重新查询|(?:取消刚才的问题|算了|取消)[，,])[，,:：]?", text)
+        if topic:
+            text = text[topic.end():]
+            payload = replace(payload, question=text, pending=None, confirmed=None, confirmed_topic=None,
+                              pending_comparison=False)
 
-        # 只接受完整匹配，避免丢弃用户附加的筛选条件。
-        pair = r"(\d{4})年(0?[1-9]|1[0-2])月(?:比|相比|和|与)(?:(\d{4})年)?(0?[1-9]|1[0-2])月"
-        report = re.fullmatch(pair + "订单退款净销售额汇总", text)
-        if report:
-            return _monthly(report, "经营汇总", payload.question)
-        monthly = re.fullmatch(r"按月统计" + pair + r"的?净销售额(?:，列出月份和净销售额)?", text)
-        if monthly:
-            return _monthly(monthly, "月度", payload.question)
-        comparison = re.fullmatch(pair + r"净销售额(?:下降|变化)(?:了)?多少[，,]?(?:按)?(百分比|金额)", text)
-        if pending and not comparison:
-            comparison = re.fullmatch(pair + r"[，,]?(?:按)?(百分比|金额)", text)
-        if comparison:
-            return _monthly(comparison, comparison[5], payload.question)
-        if re.fullmatch(r"净销售额(?:下降|变化)了?多少", text) or (
-                pending and re.fullmatch(pair + r"|百分比|金额", text)):
-            missing = ("target", "baseline", "unit")
-            if re.fullmatch(pair, text):
-                missing = ("unit",)
-            elif text in ("金额", "百分比"):
-                missing = ("target", "baseline")
-            return ActionOutput.need_clarification(
-                "请给出目标月、基准月和单位，例如 2025年4月比3月，按百分比（或按金额）。",
-                data=ClarifyResult(pending_comparison=True, intent="comparison", missing_fields=missing),
-            )
-        question = resolve_question(payload.confirmed_topic, payload.question)
-        if question is None:
-            return ActionOutput.need_clarification(
-                "请补充年份和统计指标，例如 2025年4月净销售额。",
-                data=ClarifyResult(intent="missing_topic", missing_fields=("confirmed_topic",)),
-            )
-        return ActionOutput.success(ClarifyResult(resolved_question=question))
+        # 旧主题只用于保留复杂单月查询的附加条件。结构化状态优先。
+        if not payload.confirmed and not payload.pending and FOLLOWUP.fullmatch(text):
+            question = resolve_question(payload.confirmed_topic, text)
+            if question is None:
+                # 旧接口以 confirmed_topic 表示缺主题；实际待确认快照仍保留已指定的月。
+                state, missing = resolve_business(text, payload, context.permission_version)
+                return ActionOutput.need_clarification(
+                    "请补充年份和统计指标，例如 2025年4月净销售额。",
+                    data=ClarifyResult(intent="missing_topic", missing_fields=("confirmed_topic",),
+                                       pending=PendingClarification(state, missing)),
+                )
+            if (is_denied_question(question) or context.permission_version != "orders-refunds-v1" or
+                    payload.permission_version != "orders-refunds-v1" or
+                    payload.allowed_columns not in (None, SchemaResource.columns)):
+                return ActionOutput.denied("历史条件不在授权范围内。")
+            payload = replace(payload, question=question)
+            text = re.sub(r"\s+", "", question).rstrip("？?。")
+        try:
+            result = resolve_business(text, payload, context.permission_version)
+        except PermissionError:
+            return ActionOutput.denied("当前授权不允许使用这些业务条件。")
+        except ValueError:
+            return ActionOutput.need_clarification("请提供有效的年份和月份。", data=ClarifyResult(
+                intent="missing_topic", missing_fields=("target",)))
+        if result is None:
+            return ActionOutput.success(ClarifyResult(resolved_question=payload.question, cancel_pending=cancel))
+        state, missing = result
+        if state.dimensions == ("日期",) and state.comparison:
+            return ActionOutput.unsupported("暂不支持按日比较两个月份。可先改为按月统计，再进行比较。")
+        if missing:
+            return ActionOutput.need_clarification(_prompt(state, missing), data=ClarifyResult(
+                pending_comparison=bool(state.comparison), intent="comparison" if state.comparison else "missing_topic",
+                missing_fields=missing, pending=PendingClarification(state, missing), cancel_pending=bool(topic),
+            ))
+        return ActionOutput.success(ClarifyResult(
+            target=state.target.month, baseline=state.baseline.month if state.baseline else "",
+            unit=state.unit, intent="monthly" if state.baseline else "query", state=state,
+            resolved_question=_resolved(state, payload.question), cancel_pending=cancel,
+        ))

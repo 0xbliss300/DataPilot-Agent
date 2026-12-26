@@ -116,7 +116,7 @@ DataPilot-Agent/
 │   ├── agents/               # MainAgent、用户代理、澄清与 SQL 分析
 │   ├── action/               # 查询执行与表格渲染
 │   ├── resource/             # 授权 Schema、只读查询、隔离探针与本地工具
-│   ├── memory/               # 会话历史与查询结果缓存
+│   ├── memory/               # 对话轮次、业务条件与请求执行记录
 │   ├── tracer/               # 请求耗时记录与 JSONL 导出
 │   ├── llm/                  # Mock、本地模型、OpenAI、Anthropic 和生成契约
 │   ├── web.py                # 本机 HTTP 服务与会话管理
@@ -326,13 +326,42 @@ python -X utf8 scripts/web_chat.py
 | 双模型对话 | 2025 年 4 月相比 3 月净销售额为什么下降？结合订单数和退款分析。 | 两月净销售额相差 65 元，退款减少抵消了部分降幅 |
 | 双模型对话 | 2024 年上半年哪个月净销售额最高、哪个月最低？结合订单数和退款分析。 | 查看多月计划、各指标的执行顺序与汇总结果 |
 
-**会话与数据范围**　切换模式会开启独立对话，服务端在内存中最多保留 32 个会话。双模型模式会把问题、最近六轮问答和业务规则发给所选主模型，普通查询每次最多回传十行结果。请使用可信接口和演示数据，避免将本机端口暴露到公网。
+**会话与数据范围**　切换模式会开启独立对话，服务端在内存中最多保留 32 个会话。双模型模式调用主模型时，会发送本次问题、最近六轮中可共享的问答和业务规则。历史视图会过滤本地 SQL 问答、拒绝及失败记录，普通查询每次最多回传十行结果。请使用可信接口和演示数据，避免将本机端口暴露到公网。
 
 ## 会话与追踪
 
 网页追踪写入 `reports/web-trace.jsonl`。`conv_id` 标识会话，`root_request_id` 标识一次用户提问，`parent_request_id` 对应直接委派方。主模型生成、规划和各 SQL 子任务分别有自己的 `request_id`。同一 SQL 任务的修订沿用编号，用 `candidate_id` 区分候选。主模型、规划和本机 SQL 分别使用 `main-v1`、`planner-v1`、`sql-local-v1` 提示版本。客户端声明与冻结配置冲突时停止。HTTP 返回的模型标识与请求不符也会终止，未返回标识时记录 `model_verified=false`。
 
-[会话记忆](src/datapilot_agent/memory/session_memory.py) 按会话、请求、快照、权限版本和去除首尾空白的 SQL 缓存成功与失败结果。交互入口每轮结束后释放缓存，保留最多 40 条消息。连续两次输入同样的问题仍会发起两次独立查询。下表是[底层回放测试](tests/test_demo.py)，它刻意复用请求编号与同一份内存，验证缓存的作用范围。
+[会话记忆](src/datapilot_agent/memory/session_memory.py) 在进程内分三层管理。每个用户独享一个 `ChatSession`。命令行 `/reset` 或 Python 的 `session.reset()` 会更换会话编号，同时重置以下三类记忆，保留已经脱敏的追踪记录。
+
+| 记忆 | 范围 | 写入和释放规则 |
+| --- | --- | --- |
+| [ConversationMemory](src/datapilot_agent/memory/conversation_memory.py) | 每个会话最近 20 个完整轮次 | 根请求记录一次问题、回复和状态。重试与内部工具调用不增加轮次。失败轮次只保留通用回复。 |
+| [BusinessMemory](src/datapilot_agent/memory/business_memory.py) | 每个会话一份已确认条件、一份待补充条件 | 记录指标、日期半开区间、比较方式、维度、单位、退款归属和字段来源。显式输入优先于继承值和默认值，每轮重新检查授权。查询成功后由根请求确认，失败、超时或拒绝保留上次成功主题。 |
+| [ExecutionMemory](src/datapilot_agent/memory/execution_memory.py) | 一次根请求及其子任务 | 记录候选状态和分类错误。同一会话、根请求、快照、权限版本、资源身份和有效行数上限下，去除首尾空白后相同的 SQL 可复用成功或失败结果。交互入口在根请求退出时释放。 |
+
+### 连续追问
+
+以下两组示例分别从新会话开始。每行按箭头顺序输入问题。
+
+| 输入 | 默认演示库中的预期行为 |
+| --- | --- |
+| 3月净销售额下降多少 → 2025年，和上月比 | 先追问年份和基准，补充后比较 2025 年 3 月与 2 月。2 月没有订单，提示缺少月份，不能把缺失当成零。 |
+| 2025年3月净销售额 → 和上月比 → 改成退款金额 → 按百分比展示 | 沿用月份和比较方式，切换到按下单日归属的退款金额。缺少 2 月数据时不计算百分比。 |
+
+输入“取消”可放弃待补充的问题。完整的新问题可切换主题。双模型模式中，能从已确认条件补全的追问、澄清和取消由本地业务链路处理，主模型调用次数可以为零。多指标规划不把最后一项子查询当作下一轮主题。
+
+“和上月比”以已确定的目标月为准。单独问“上月净销售额”时，按业务时区（默认 `Asia/Shanghai`）在每个根请求开始时确定当天日期，所有子任务沿用该日期。可通过 `ChatSession(client, resource, reference_date=date(2025, 4, 15), timezone="Asia/Shanghai")` 注入参考日期（`from datetime import date`），此时上月为 2025 年 3 月。只提供“3 月”时仍需从上下文确定年份，否则会请求补充。当前实现按自然月处理，退款时间不在演示表中，不能按退款发生月统计。
+
+在仓库根目录运行以下离线回归，使用模拟模型和临时 SQLite 数据库。
+
+```powershell
+conda run -n datapilot-agent python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integration tests.test_memory_isolation tests.test_memory_trace tests.test_conversation_memory tests.test_execution_memory -v
+```
+
+### 执行复用与追踪
+
+连续两次输入同样的问题仍会发起两次独立查询。下表是[底层回放测试](tests/test_demo.py)，它刻意复用请求编号与同一份内存，验证缓存的作用范围。
 
 | 请求顺序 | 会话 | 结果来源           | 累计查询次数 |
 | -------- | ---- | ------------------ | -----------: |
