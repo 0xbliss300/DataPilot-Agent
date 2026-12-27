@@ -77,6 +77,8 @@ class SQLAction:
         try:
             with operation(self.state, "business_db", event):
                 data = self.resource.execute(sql, timeout_seconds=timeout_seconds, max_rows=max_rows)
+                if type(data) is not QueryResult:
+                    raise TypeError("SQL 资源必须返回 QueryResult")
                 if len(data.rows) > max_rows:
                     raise ValueError(f"结果超过 {max_rows} 行，请缩小查询范围")
                 event["row_count"] = len(data.rows)

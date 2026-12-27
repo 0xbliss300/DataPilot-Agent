@@ -3,6 +3,7 @@ from dataclasses import replace
 import re
 
 from .base import ActionOutput
+from .executor import ActionSpec
 from .payloads import ClarifyInput
 from .results import ClarifyResult
 from ..core.context import AgentContext
@@ -99,3 +100,8 @@ class ClarifyAction:
             unit=state.unit, intent="monthly" if state.baseline else "query", state=state,
             resolved_question=_resolved(state, payload.question), cancel_pending=cancel,
         ))
+
+
+def clarify_spec() -> ActionSpec[ClarifyInput, ClarifyResult]:
+    """为当前执行器创建独立的澄清动作和输入输出规格。"""
+    return ActionSpec(ClarifyAction(), ClarifyInput, ClarifyResult)

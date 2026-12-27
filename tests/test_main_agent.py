@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 import httpx
 
+from datapilot_agent.action import ActionOutput
+from datapilot_agent.agents.main_agent import MainAgent
 from datapilot_agent.llm.main_client import MainClient
 from datapilot_agent.web import Conversations
 from tests.test_team import SessionCase, ScriptedClient
@@ -15,6 +17,23 @@ def call(q, cid="a"):
 
 
 class MainTest(SessionCase):
+    def test_failed_preflight_stops_before_model_or_tools(self):
+        session = self.session()
+        client = self.build(["should not be called"]).main_factory()
+        agent = MainAgent(client, session)
+        failure = ActionOutput.failure("INVALID_INPUT", "无法解析查询条件")
+        with patch.object(agent, "_resolve", return_value=failure):
+            result = agent.receive(("2025年4月订单数", lambda *_: None))
+        self.assertEqual(result["reply"], failure.message)
+        self.assertEqual((result["main_calls"], result["calls"], result["executions"]), (0, 0, 0))
+        self.assertEqual(result["tools"], [])
+        self.assertEqual(self.sent, [])
+        self.assertIsNone(session.memory.business.get_confirmed(session.conv_id))
+        roots = [row for row in session.tracer.spans if row["stage"] == "request"]
+        self.assertEqual(len(roots), 1)
+        self.assertEqual((roots[0]["status"], roots[0]["stop_reason"]), ("failed", "INVALID_INPUT"))
+        self.assertEqual((roots[0]["llm_calls"], roots[0]["tool_calls"]), (0, 0))
+
     def plan(self, steps):
         return [dict(type="function", id="p", function=dict(name="plan_monthly",
                 arguments=json.dumps(dict(start="2025-03", end="2025-04", steps=steps))))]

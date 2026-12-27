@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar, is_typeddict
 
 from .base import Action, ActionOutput, InputT, OutputT
 from ..core.context import AgentContext
@@ -12,34 +12,50 @@ if TYPE_CHECKING:
     from ..resource.base import QueryDenied
 
 
+SpecInputT = TypeVar("SpecInputT")
+
+
 @dataclass(frozen=True)
-class _Registration:
-    action: Action
-    input_type: type
-    output_type: type
+class ActionSpec(Generic[SpecInputT, OutputT]):
+    """声明一个动作实例及其精确的运行时输入和输出类型。"""
+
+    action: Action[SpecInputT, OutputT]
+    input_type: type[SpecInputT]
+    output_type: type[OutputT]
 
 
 class ActionExecutor:
     def __init__(self, pipeline: MiddlewarePipeline):
         self.pipeline = pipeline
-        self._actions: dict[str, _Registration] = {}
+        self._actions: dict[str, ActionSpec] = {}
 
     def register(self, action: Action[InputT, OutputT], input_type: type[InputT],
                  output_type: type[OutputT]) -> None:
         """显式注册受信实例和数据类型。拒绝无效声明和重名覆盖。"""
-        if not isinstance(action, Action) or not callable(action.run):
-            raise TypeError("动作必须声明 name 和 run")
-        if type(action.name) is not str or not action.name.strip():
+        self.register_spec(ActionSpec(action, input_type, output_type))
+
+    def register_spec(self, spec: ActionSpec[SpecInputT, OutputT]) -> None:
+        """验证并注册规格。无效声明抛出 TypeError，重复实例或名称抛出 ValueError。"""
+        if not isinstance(spec, ActionSpec):
+            raise TypeError("必须提供 ActionSpec")
+        action = spec.action
+        if isinstance(action, type) or not isinstance(action, Action) or not callable(action.run):
+            raise TypeError("必须提供声明 name 和 run 的动作实例")
+        name = action.name
+        if type(name) is not str or not name.strip():
             raise ValueError("动作名不能为空")
-        if not isinstance(input_type, type) or not isinstance(output_type, type):
-            raise TypeError("必须注册具体的输入和输出类型")
-        if action.name in self._actions:
+        for payload_type in (spec.input_type, spec.output_type):
+            # Any、TypedDict 和协议能通过 type 检查，但不能成为精确匹配的载荷类型。
+            if (not isinstance(payload_type, type) or payload_type is Any
+                    or is_typeddict(payload_type) or getattr(payload_type, "_is_protocol", False)):
+                raise TypeError("必须注册具体的输入和输出类型")
+        if name in self._actions or any(binding.action is action for binding in self._actions.values()):
             raise ValueError("动作已注册")
-        self._actions[action.name] = _Registration(action, input_type, output_type)
+        self._actions[name] = spec
 
     def execute(self, context: AgentContext, action: Action[InputT, OutputT], payload: InputT,
                 *, stage: str = "", attempt: int = 0, candidate_id: str = "",
-                on_denied: Callable[[QueryDenied], ActionOutput[OutputT]] | None = None) -> ActionOutput[OutputT]:
+                on_denied: Callable[[QueryDenied], object] | None = None) -> ActionOutput[OutputT]:
         """按实例身份执行一次。拒绝未注册动作，类型不符抛 TypeError，运行异常原样上抛。"""
         from ..core.middleware import ActionCall
 
@@ -58,12 +74,11 @@ class ActionExecutor:
             return output
 
         def denied(exc):
-            # 页面可观察拒绝信息，但不能覆盖守卫结论或让后置钩子收到成功结果。
+            # 回调供页面和统计观察拒绝事件，拒绝结果统一取自守卫。
+            output = ActionOutput.denied(str(exc))
             if on_denied is not None:
-                output = on_denied(exc)
-                if type(output) is ActionOutput and output.status == "denied":
-                    return output
-            return ActionOutput.denied(str(exc))
+                on_denied(exc)
+            return output
 
         call = ActionCall(name, payload, stage, attempt, candidate_id)
         return self.pipeline.run_action(

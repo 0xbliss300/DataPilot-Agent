@@ -65,7 +65,7 @@ print(result.data.value.month)  # 2024-12
 
 [ChatSession](src/datapilot_agent/qa.py) 为每个问题创建请求，由 `UserProxyAgent` 转交给 `SQLAnalystAgent`。[AgentTeam](src/datapilot_agent/core/team.py) 用独立的 `RunState` 记录本次请求的生成次数、查库次数、缓存命中和停止原因。
 
-团队每轮把五种动作注册到同一个 [ActionExecutor](src/datapilot_agent/action/executor.py)。执行器检查[输入类型](src/datapilot_agent/action/payloads.py)和[结果类型](src/datapilot_agent/action/results.py)，复用团队的权限、预算和追踪中间件。每个动作通过 `run(context, payload)` 返回 `ActionOutput`。模型生成与重试由团队调度。
+每个 SQL 请求通过 [动作装配](src/datapilot_agent/core/sql_action_bindings.py) 把五种动作注册到同一个 [ActionExecutor](src/datapilot_agent/action/executor.py)。不可变的 `ActionSpec` 绑定动作实例和精确的输入输出类型。执行器在运行前核对实例身份和[输入类型](src/datapilot_agent/action/payloads.py)，并检查动作返回的[结果类型](src/datapilot_agent/action/results.py)。权限、预算和追踪仍由中间件管道处理。每个动作通过 `run(context, payload)` 返回 `ActionOutput`。模型生成与重试由团队调度。
 
 SQL 专家在 `build()` 时直接创建 `AgentTeam`，由团队统一管理重试预算。每次 `act` 只提交当前候选的查询动作。调用 `bind(..., workflow_config=SQLWorkflowConfig(...))` 可传入时钟、事件回调、复查策略、探针资源、样本编号及缓存清理选项。复查策略须与上下文一致。`ChatSession` 设置 `release_execution=True`，请求结束后释放执行缓存。底层固定回放保留原位置参数和默认值 `False`，允许复用同一请求的执行记录。旧 SQL 回放客户端仍可提供 `generate(request)`，在线客户端需支持关键字参数 `timeout`。
 
@@ -83,7 +83,7 @@ SQL 专家在 `build()` 时直接创建 `AgentTeam`，由团队统一管理重�
 开发时，旧的 `run(context, sql)` 和 `run(result)` 分别改用 `SQLInput` 和 `RenderInput`。以下离线示例用一行模拟数据单独注册并执行渲染动作。
 
 ```python
-from datapilot_agent.action.executor import ActionExecutor
+from datapilot_agent.action import ActionExecutor, ActionSpec
 from datapilot_agent.action.payloads import RenderInput
 from datapilot_agent.action.render_action import RenderAction
 from datapilot_agent.action.results import QueryResult, RenderResult
@@ -94,7 +94,7 @@ context = AgentContext("demo", "request-1", "mock")
 result = QueryResult(("净销售额分",), ((13500,),), 0.0)
 executor = ActionExecutor(MiddlewarePipeline.with_defaults(()))
 renderer = RenderAction()
-executor.register(renderer, RenderInput, RenderResult)
+executor.register_spec(ActionSpec(renderer, RenderInput, RenderResult))
 output = executor.execute(context, renderer, RenderInput(result))
 print(output.data.content if output.status == "success" else output.message)
 ```
@@ -105,9 +105,9 @@ print(output.data.content if output.status == "success" else output.message)
 
 [中间件管道](src/datapilot_agent/core/middleware.py) 统一执行动作的权限、预算、循环检查、追踪和异常分类。通用模型守卫核对请求和响应身份以及生成终态。[SQL 专用守卫](src/datapilot_agent/core/sql_guards.py) 另外校验 SQL 生成契约及动作权限，原有守卫导入路径仍可用。SQL 循环熔断直接使用执行记忆中当前请求的失败集合，进入修订时记录一次 SQL 与错误码，其他 SQL 子任务拥有各自的失败记录。
 
-主代理通过受控澄清动作解析用户问题。继承主题、补充条件等直接走 SQL 的追问会一次性复用同一会话与请求内的解析结果，并保留 `memory.resolve` 和适用的 `memory.merge` 追踪。普通查询和规划子任务按自己的问题解析，SQL 执行前仍经过权限检查。
+主代理与 SQL 团队通过同一个动作规格工厂创建独立的澄清动作。继承主题、补充条件等直接走 SQL 的追问会一次性复用同一会话与请求内的解析结果，并保留 `memory.resolve` 和适用的 `memory.merge` 追踪。入口澄清失败时记录本次请求失败并终止。普通查询和规划子任务按自己的问题解析，SQL 执行前仍经过权限检查。
 
-主模型链路默认最多处理四次工具动作。模型在同一轮返回多项查询时，管道先确认剩余名额足以处理整批，再逐项执行和计数。进入月度规划后，同一请求最多查询八次，包含主模型已发出的查询。规划器需要拆成两段查询时，先检查是否还剩两个名额，预算不足时在首段前停止。重复查询触发循环拦截，已经执行的结果仍可展示。工具动作的计数与 SQL 生成尝试次数、实际数据库执行次数各自独立。
+主代理和规划器通过已注册的动作委派查数、两月比较与月度规划，后置钩子可观察结构化结果。主模型链路默认最多处理四次工具动作。模型在同一轮返回多项查询时，管道先确认剩余名额足以处理整批，再逐项执行和计数。进入月度规划后，同一请求最多查询八次，包含主模型已发出的查询。规划器需要拆成两段查询时，先检查是否还剩两个名额，预算不足时在首段前停止。重复查询触发循环拦截，已经执行的结果仍可展示。工具动作的计数与 SQL 生成尝试次数、实际数据库执行次数各自独立。
 
 ### 请求上下文与限制
 

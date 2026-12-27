@@ -6,14 +6,12 @@ import json
 import re
 from time import monotonic, perf_counter
 
-from ..action.clarify_action import ClarifyAction
+from ..action.clarify_action import clarify_spec
 from ..action.executor import ActionExecutor
-from ..action.payloads import ClarifyInput
-from ..action.results import ClarifyResult
+from ..action.sales_actions import MonthlyPlanAction, SalesQueryAction, execute_sales_tool
 from ..core.agent import Agent
 from ..core.errors import AgentError
 from ..core.middleware import (
-    ActionCall,
     BudgetGuardMiddleware,
     MiddlewarePipeline,
     TracingMiddleware,
@@ -21,6 +19,7 @@ from ..core.middleware import (
 from ..core.config import ModelConfig
 from .clarifier import ClarifierAgent
 from .planner import PlannerAgent, complete
+from ..resource.errors import QueryDenied
 from ..resource.schema import SchemaResource
 
 SYSTEM = """你是 DataPilot 的 MainAgent，用用户使用的语言自然回答，可以闲聊、解释概念。
@@ -205,12 +204,12 @@ class MainAgent(Agent):
 
     def _resolve(self, context, question, turn, pipeline):
         """只读判断是否已有确定性追问，持久化仍由最终执行的根请求负责。"""
-        action = ClarifyAction()
+        spec = clarify_spec()
         executor = ActionExecutor(pipeline)
-        executor.register(action, ClarifyInput, ClarifyResult)
+        executor.register_spec(spec)
         return ClarifierAgent.resolve(
             partial(executor.execute, context, stage="memory.resolve"),
-            action, self.session.memory, context.conv_id, question,
+            spec.action, self.session.memory, context.conv_id, question,
             turn=turn, reference_date=context.reference_date, timezone=context.timezone,
             allowed_columns=self.session.schema.allowed_columns(), permission_version=context.permission_version,
         )
@@ -241,6 +240,7 @@ class MainAgent(Agent):
         )
         budget_guard = pipeline.get(BudgetGuardMiddleware)
         preflight_timeout = None
+        preflight_failed = False
         denied = False
         try:
             budget_guard.check_budget(context)
@@ -250,24 +250,27 @@ class MainAgent(Agent):
             budget_guard.check_budget(context)
             resolved = outcome.data
             denied = outcome.status == "denied"
+            preflight_failed = outcome.status == "failed"
         except TimeoutError as exc:
             preflight_timeout = exc
         else:
             if outcome.status in ("need_clarification", "unsupported") or (
-                    resolved and (resolved.intent == "cancel"
-                                  or (resolved.state and resolved.state.is_followup))):
+                    outcome.status == "success" and resolved and (
+                        resolved.intent == "cancel" or (resolved.state and resolved.state.is_followup)
+                    )):
                 return self._direct(context, question, emit, outcome)
-        # 入口拒绝只保留根记录，等待耗时仍计入根。
+        # 入口预检终止时只保留根记录，等待耗时仍计入根。
+        preflight_stopped = denied or preflight_failed or preflight_timeout is not None
         release_span = partial(self.session.tracer.span, context.request_id, "memory.release",
                                **context.trace_fields(), turn=turn)
         execution_scope = (
-            nullcontext() if denied or preflight_timeout is not None
+            nullcontext() if preflight_stopped
             else memory.execution_scope(context, release_span=release_span)
         )
         with pipeline.around(
-            context, "request", agent="MainAgent", queue_detail=not denied,
+            context, "request", agent="MainAgent", queue_detail=not (denied or preflight_failed),
         ) as root, execution_scope:
-            if denied or preflight_timeout is not None:
+            if preflight_stopped:
                 try:
                     if denied:
                         budget_guard.check_budget(context)
@@ -275,9 +278,15 @@ class MainAgent(Agent):
                         budget_guard.check_budget(context)
                 except TimeoutError as exc:
                     preflight_timeout = exc
-                code = "TIMEOUT" if preflight_timeout is not None else "DENIED"
+                if preflight_timeout is not None:
+                    status, code, reply = "failed", "TIMEOUT", str(preflight_timeout)
+                elif denied:
+                    status, code, reply = "denied", "DENIED", "仅允许查询已授权的订单和退款字段。"
+                else:
+                    status, code = "failed", outcome.error_code
+                    reply = outcome.message or "无法解析查询条件，请重试。"
                 root.update(
-                    status="failed" if code == "TIMEOUT" else "denied",
+                    status=status,
                     error_code=code,
                     stop_reason=code,
                     main_calls=0,
@@ -289,7 +298,6 @@ class MainAgent(Agent):
                     cache_hits=0,
                 )
                 memory.conversation.append(context.conv_id, question, "", code, request_id=context.request_id)
-                reply = str(preflight_timeout) if code == "TIMEOUT" else "仅允许查询已授权的订单和退款字段。"
                 return dict(reply=reply, tools=[], main_calls=0,
                             calls=0, executions=0)
 
@@ -316,13 +324,14 @@ class MainAgent(Agent):
             planned = False
             stop_reason = ""
 
-            def run_query(subquestion):
-                result = self.send(tool, subquestion)
-                if result["reason"] == "SUCCESS":
-                    budget_guard.check_budget(context)
-                # 子查询失败仍留在工具历史中，用于呈现故障和实际调用次数。
-                results.append(result)
-                return result
+            def query_sales(_context, subquestion):
+                return self.send(tool, subquestion)
+
+            tool_executor = ActionExecutor(pipeline)
+            query_action = SalesQueryAction(query_sales, results, budget_guard.check_budget)
+            compare_action = SalesQueryAction(query_sales, results, budget_guard.check_budget, compare_months=True)
+            tool_executor.register(query_action, str, dict)
+            tool_executor.register(compare_action, str, dict)
 
             try:
                 while True:
@@ -354,12 +363,17 @@ class MainAgent(Agent):
                             clock=self.clock,
                             prior_main_queries=budget_guard.tool_calls,
                         )
+                        plan_action = MonthlyPlanAction(planner)
+                        tool_executor.register(plan_action, dict, str)
                         try:
-                            reply = pipeline.run_action(
-                                context,
-                                ActionCall("tool.plan_monthly", calls[0][1], stage="planner.run"),
-                                lambda: planner.receive(calls[0][1]),
+                            output = execute_sales_tool(
+                                tool_executor, context, plan_action, calls[0][1], stage="planner.run",
                             )
+                            if output.status == "denied":
+                                raise QueryDenied(output.message)
+                            if output.status != "success":
+                                raise RuntimeError(output.message or "月度计划未完成")
+                            reply = output.data
                             completed = True
                         finally:
                             tool.warning |= plan_tool.warning
@@ -371,16 +385,14 @@ class MainAgent(Agent):
                         report = calls[0][1]
                         emit("AgentTeam", "合并两个月的订单、实付、退款和净销售额，按实际结果计算")
 
-                        result = pipeline.run_action(
-                            context,
-                            ActionCall("tool.compare_months", report, stage="tool.compare_months"),
-                            lambda: run_query(report),
+                        output = execute_sales_tool(
+                            tool_executor, context, compare_action, report, stage="tool.compare_months",
                         )
-                        reply = result["reply"]
+                        reply = output.data["reply"] if output.data is not None else output.message
                         if "能力" in question or "介绍" in question:
                             reply = "我可以查询订单和退款、比较销售指标，并展示实际执行的 SQL。\n" + reply
-                        completed = result["reason"] == "SUCCESS"
-                        stop_reason = result["reason"]
+                        completed = output.status == "success"
+                        stop_reason = output.data["reason"] if output.data is not None else output.error_code
                         emit("AgentTeam", "汇总完成" if completed else "汇总失败")
                         break
                     if not calls:
@@ -394,16 +406,14 @@ class MainAgent(Agent):
                     budget_guard.ensure_tool_capacity(len(calls))
                     messages.append(message)
                     for cid, subquestion in calls:
-                        result = pipeline.run_action(
-                            context,
-                            ActionCall("tool.query_sales", subquestion, stage="tool.query_sales"),
-                            lambda: run_query(subquestion),
+                        output = execute_sales_tool(
+                            tool_executor, context, query_action, subquestion, stage="tool.query_sales",
                         )
-                        if result["reason"] == "TIMEOUT":
-                            raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
-                        if result["reason"] != "SUCCESS":
-                            raise RuntimeError(result["reply"] or "查询未完成")
-                        messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(result)))
+                        if output.error_code == "TIMEOUT":
+                            raise TimeoutError(output.message or "请求总时间预算已耗尽")
+                        if output.status != "success":
+                            raise RuntimeError(output.message or "查询未完成")
+                        messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(output.data)))
                 budget_guard.check_budget(context)
                 if completed and results:
                     # 单条工具可补全根任务。多步规划没有唯一指标时，不继承末尾子查询。

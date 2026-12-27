@@ -7,6 +7,8 @@ import re
 from time import monotonic
 from uuid import uuid4
 
+from ..action.executor import ActionExecutor
+from ..action.sales_actions import SalesQueryAction, execute_sales_tool
 from ..core.agent import Agent
 from ..core.errors import ContractViolationError
 from ..llm.errors import ModelServiceError
@@ -14,7 +16,6 @@ from ..core.budget import TimeBudget
 from ..core.config import ModelConfig
 from ..core.context import AgentContext
 from ..core.middleware import (
-    ActionCall,
     BudgetGuardMiddleware,
     MiddlewarePipeline,
     ModelContractGuard,
@@ -135,6 +136,15 @@ class PlannerAgent(Agent):
             clock=self.clock, contract_guard=None, max_tool_calls=MAX_PLAN_QUERIES - prior_main_queries,
         )
         self._budget_guard = self.pipeline.get(BudgetGuardMiddleware)
+        self._executor = ActionExecutor(self.pipeline)
+        self._query_action = SalesQueryAction(self._receive_query, self.results, self._budget_guard.check_budget)
+        self._executor.register(self._query_action, str, dict)
+
+    def _receive_query(self, context, question):
+        receive_planned = getattr(self.tool, "receive_planned", None)
+        if callable(receive_planned):
+            return receive_planned(question, context, self.clock)
+        return self.send(self.tool, question)
 
     def _span(self, stage, **extra):
         if not self.tracer:
@@ -205,34 +215,24 @@ class PlannerAgent(Agent):
         join = "退款先按订单汇总为 r 再左连接为 t，无退款按零。" if key in ("net", "refunds") else "只查 orders o。"
         q = (f"按月统计{label}，使用 {condition} 筛选并按月份分组。{join}"
              f"依次输出 {group}、{expr}，每月一行。")
-        def _run_query():
-            receive_planned = getattr(self.tool, "receive_planned", None)
-            if callable(receive_planned):
-                result = receive_planned(q, self.context, self.clock)
-            else:
-                result = self.send(self.tool, q)
-            if result["reason"] == "SUCCESS":
-                self._budget_guard.check_budget(self.context)
-            self.results.append(result)
-            return result
-
-        result = self.pipeline.run_action(
-            self.context,
-            ActionCall("tool.query_sales", q, stage="planner.query"),
-            _run_query,
+        output = execute_sales_tool(
+            self._executor, self.context, self._query_action, q, stage="planner.query",
         )
-        if result["reason"] == "TIMEOUT":
-            raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
-        if result["reason"] not in ("SUCCESS", "BUDGET_EXHAUSTED", "REPEATED_ERROR", "QUERY_LIMIT"):
-            raise RuntimeError(result["reply"] or "工具拒绝，停止计划")
+        if output.error_code == "TIMEOUT":
+            raise TimeoutError(output.message or "请求总时间预算已耗尽")
+        if output.status != "success":
+            if output.error_code not in ("BUDGET_EXHAUSTED", "REPEATED_ERROR", "QUERY_LIMIT"):
+                raise RuntimeError(output.message or "工具拒绝，停止计划")
+            with self._span("planner.check", metric=key) as check:
+                check.update(status="failed", approved=False, error_code=output.error_code)
+            return None
         with self._span("planner.check", metric=key) as check:
-            rows = (result["table"] or {}).get("rows", [])
+            rows = (output.data["table"] or {}).get("rows", [])
             valid = (len(rows) == len(months) and all(len(r) == 2 and r[0] in months and
                      re.fullmatch(r"-?[0-9]+", r[1] or "") for r in rows))
             values = {m: int(v) for m, v in rows} if valid else {}
             if len(values) != len(months):
-                reason = "INVALID_ROWS" if result["reason"] == "SUCCESS" else result["reason"]
-                check.update(status="failed", approved=False, error_code=reason)
+                check.update(status="failed", approved=False, error_code="INVALID_ROWS")
                 return None
             check["approved"] = True
             return values

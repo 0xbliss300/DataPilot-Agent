@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 from ..memory.types import BusinessState
 from ..resource.stats import ResourceStats
-from ..action.verify_action import ReviewDecision
+from ..action.results import ReviewDecision
 
 
 @dataclass
