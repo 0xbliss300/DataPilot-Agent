@@ -1,5 +1,6 @@
 """执行主模型的月度指标计划。只接受已授权的指标和自然月，并共享外层截止时间与追踪树。"""
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 import inspect
 import re
@@ -96,15 +97,35 @@ class PlannerAgent(Agent):
         session = getattr(tool, "session", None)
         self.clock = clock or getattr(session, "clock", None) or monotonic
         self.client_prompt = client_prompt or getattr(client, "prompt_version", "main-v1")
+        budget = getattr(tool, "budget", None)
+        tool_deadline = getattr(tool, "deadline", None)
+        limits = [limit for limit in (deadline, tool_deadline, getattr(budget, "deadline", None))
+                  if limit is not None]
+        cutoff = min(limits) if limits else None
         if context is None:
             model = ModelConfig(getattr(client, "provider", "openai"), getattr(client, "model", "unknown"),
-                                prompt_version, llm_timeout)
-            context = AgentContext(
-                conv_id or getattr(session, "conv_id", None) or uuid4().hex,
-                request_id or uuid4().hex, model=model, agent_name="planner",
-                budget=TimeBudget.create(deadline=deadline if deadline is not None else getattr(tool, "deadline", None),
-                                         now=self.clock()),
-            )
+                                prompt_version, min(llm_timeout, getattr(session, "llm_timeout", llm_timeout)))
+            if budget is not None and cutoff is not None and (budget.deadline is None or cutoff < budget.deadline):
+                budget = budget.with_deadline(cutoff)
+            parent = getattr(tool, "parent", None)
+            if parent is not None:
+                model = replace(model, timeout_seconds=min(model.timeout_seconds, parent.llm_timeout))
+                context = parent.child("planner", request_id=request_id, model=model)
+            elif callable(getattr(session, "root_context", None)):
+                if conv_id is not None and conv_id != session.conv_id:
+                    raise ValueError("规划上下文与会话不一致")
+                context = session.root_context(
+                    request_id=request_id, deadline=cutoff if budget is None else None, budget=budget,
+                    model=model, agent_name="planner", clock=self.clock,
+                )
+            else:
+                context = AgentContext(
+                    conv_id or getattr(session, "conv_id", None) or uuid4().hex,
+                    request_id or uuid4().hex, model=model, agent_name="planner",
+                    budget=budget or TimeBudget.create(deadline=cutoff, now=self.clock()),
+                )
+        if cutoff is not None and (context.deadline is None or cutoff < context.deadline):
+            context = replace(context, budget=context.budget.with_deadline(cutoff))
         self.context = context
         self.pipeline = MiddlewarePipeline([
             BudgetGuardMiddleware(clock=self.clock, max_tool_calls=8),
@@ -127,6 +148,7 @@ class PlannerAgent(Agent):
             if memory is not None else nullcontext()
         )
         with self._span("planner.run") as span_event, execution_scope:
+            self._budget_guard.check_budget(self.context)
             with self._span("planner.validate") as check:
                 try:
                     if set(plan) != {"start", "end", "steps"}:
@@ -142,6 +164,7 @@ class PlannerAgent(Agent):
                     check.update(approved=False, error_code="INVALID_PLAN")
                     raise
                 check["approved"] = True
+            self._budget_guard.check_budget(self.context)
             self.emit("PlannerAgent", f"{months[0]} 至 {months[-1]} · " +
                       " → ".join(FIELDS[s][0] for s in steps) + " → 核对与汇总")
             values = {}
@@ -186,6 +209,8 @@ class PlannerAgent(Agent):
                 result = receive_planned(q, self.context, self.clock)
             else:
                 result = self.send(self.tool, q)
+            if result["reason"] == "SUCCESS":
+                self._budget_guard.check_budget(self.context)
             self.results.append(result)
             return result
 
@@ -194,7 +219,6 @@ class PlannerAgent(Agent):
             ActionCall("tool.query_sales", q, stage="planner.query"),
             _run_query,
         )
-        self._budget_guard.check_budget(self.context)
         if result["reason"] == "TIMEOUT":
             raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
         if result["reason"] not in ("SUCCESS", "BUDGET_EXHAUSTED", "REPEATED_ERROR", "QUERY_LIMIT"):

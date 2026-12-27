@@ -71,8 +71,8 @@ class ClarifyAction:
                     data=ClarifyResult(intent="missing_topic", missing_fields=("confirmed_topic",),
                                        pending=PendingClarification(state, missing)),
                 )
-            if (is_denied_question(question) or context.permission_version != "orders-refunds-v1" or
-                    payload.permission_version != "orders-refunds-v1" or
+            if (is_denied_question(question) or context.permission_version != payload.permission_version or
+                    context.permission_version != payload.confirmed_topic.permission_version or
                     payload.allowed_columns not in (None, SchemaResource.columns)):
                 return ActionOutput.denied("历史条件不在授权范围内。")
             payload = replace(payload, question=question)

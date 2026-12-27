@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import math
+import os
 import re
 from time import monotonic
 from functools import partial
@@ -12,6 +13,7 @@ from .stats import driver_call
 from .errors import ResourceLimitExceeded
 from .base import QueryDenied, QueryError, QueryTimeout
 from .schema import SchemaResource
+from .versions import version_label
 
 
 def extend_demo(path):
@@ -69,8 +71,10 @@ class SQLiteResource:
     timeout_seconds = 2
     max_rows = 100
 
-    def __init__(self, path, *, timeout_seconds=2, max_rows=100, policy=None):
-        """仅允许调用方收紧演示库的时间和行数上限。"""
+    def __init__(self, path, *, timeout_seconds=2, max_rows=100, policy=None, data_version=None):
+        """调用方可收紧上限，并提供随外部数据快照更新的版本。"""
+        if data_version is not None and (type(data_version) is not str or not data_version.strip()):
+            raise ValueError("数据版本须为非空字符串")
         caps = ResourcePolicy(timeout_seconds=timeout_seconds, max_rows=max_rows,
                               allowed_tools={"month_offset"} if policy is None else policy.allowed_tools)
         self._policy = caps if policy is None else policy.restrict(caps)
@@ -78,12 +82,47 @@ class SQLiteResource:
         self.timeout_seconds = self.policy.timeout_seconds
         self.max_rows = self.policy.max_rows
         self.cache_identity = object()
-        self.uri = Path(path).resolve().as_uri() + "?mode=ro"
+        self._path = Path(path).resolve()
+        self._data_version = data_version
+        self.uri = self._path.as_uri() + "?mode=ro"
         self.executions = 0
 
     @property
     def policy(self):
         return self._policy
+
+    def context_snapshot_id(self):
+        """标识数据版本。自动识别时无法读取快照文件则抛 RuntimeError。"""
+        def stamp(path, *, wal=False):
+            try:
+                with path.open("rb") as db:
+                    stat = os.fstat(db.fileno())
+                    if wal and not stat.st_size:
+                        return None
+                    header = db.read(32)
+                    if wal and len(header) == 32:
+                        page_size = int.from_bytes(header[8:12], "big")
+                        frame_size = 24 + page_size
+                        frames = (stat.st_size - 32) // frame_size
+                        if frames > 0:
+                            db.seek(32 + (frames - 1) * frame_size)
+                            header += db.read(24)
+            except FileNotFoundError:
+                if wal:
+                    return None
+                raise RuntimeError("无法读取数据快照版本") from None
+            except OSError:
+                raise RuntimeError("无法读取数据快照版本") from None
+            # SQLite 文件头含变更计数，WAL 最新完整帧头含校验和。
+            # 补充文件元数据，识别发生于同一系统时钟粒度的提交。
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, header.hex()
+
+        if self._data_version is None:
+            wal = self._path.with_name(self._path.name + "-wal")
+            version = (stamp(self._path), stamp(wal, wal=True))
+        else:
+            version = self._data_version
+        return version_label("data", self.info.name, self.info.version, os.path.normcase(self._path), version)
 
     def _connect(self, timeout=None):
         limit = self.timeout_seconds if timeout is None else timeout

@@ -143,6 +143,12 @@ class MemoryIntegrationTests(SessionCase):
         with self.assertRaises(ValueError):
             session.ask("和上月比", context=context)
         self.assertEqual(len(session.client.requests), 1)
+        self.assertIsNone(session.last_state)
+        # 即使重新装配合法上下文，也不能在授权收紧后继承原业务条件。
+        with patch.object(self.db, "_policy", ResourcePolicy(allowed_tables={"orders"})):
+            with self.assertRaises(ValueError):
+                session.ask("和上月比")
+        self.assertEqual(len(session.client.requests), 1)
         self.assertEqual(session.last_state.stop_reason, "DENIED")
         with self.assertRaises(ValueError):
             session.root_context(timezone="Unknown/Zone")

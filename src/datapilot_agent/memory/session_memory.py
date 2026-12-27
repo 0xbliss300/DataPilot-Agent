@@ -17,6 +17,7 @@ _LOG = logging.getLogger(__name__)
 class MonthTopic:
     year: str
     template: str
+    permission_version: str = "orders-refunds-v1"
 
     def resolve(self, month):
         """只替换明确的年月，保留原问题的指标、单位和附加条件。"""
@@ -52,13 +53,13 @@ class AgentMemory:
         """仅处理单月简短追问。缺少前文时返回 None，避免跨会话猜测。"""
         return resolve_question(self.topics.get(conv_id), question)
 
-    def confirm(self, conv_id, question):
+    def confirm(self, conv_id, question, *, permission_version="orders-refunds-v1"):
         """只继承成功查询中唯一明确的年月。多月对比和单日问题不套用。"""
         self.topics.pop(conv_id, None)
         match = MONTH.search(question)
         if (match and METRIC.search(question) and len(re.findall(r"\d+\s*月", question)) == 1
                 and not re.match(r"\s*\d", question[match.end():])):
-            self.topics[conv_id] = MonthTopic(match[1], question)
+            self.topics[conv_id] = MonthTopic(match[1], question, permission_version)
 
     @contextmanager
     def execution_scope(self, context, *, release_span=nullcontext):

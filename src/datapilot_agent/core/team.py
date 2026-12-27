@@ -213,20 +213,24 @@ class AgentTeam:
             return reply
         if plan and plan.pending:
             with self.span("memory.pending", turn=turn, missing_fields=plan.pending.missing_fields):
+                self._check_budget()
                 memory.business.save_pending(ctx.conv_id, plan.pending)
         elif plan and (plan.intent == "cancel" or (plan.cancel_pending and self.state.stop_reason != "SUCCESS")):
             with self.span("memory.cancel", turn=turn):
+                self._check_budget()
                 memory.business.cancel_pending(ctx.conv_id)
         elif self.state.stop_reason == "SUCCESS":
+            schema = getattr(self.agent.action.resource, "schema", None)
+            preserve_topic = plan.state is None and schema and schema.allowed_columns() == SchemaResource.columns
             with self.span("memory.commit", turn=turn):
-                # 附带额外筛选的单月旧查询只在默认授权下保留模板，结构化状态优先。
+                # 结构化状态优先。旧单月模板仅在授权版本匹配且模板所需字段均可见时复用。
+                self._check_budget()
                 memory.topics.pop(ctx.conv_id, None)
                 if plan.state is None:
                     memory.business.clear(ctx.conv_id)
-                    schema = getattr(self.agent.action.resource, "schema", None)
-                    if (schema and schema.allowed_columns() == SchemaResource.columns
-                            and ctx.permission_version == "orders-refunds-v1"):
-                        memory.confirm(ctx.conv_id, plan.resolved_question)
+                    if preserve_topic:
+                        memory.confirm(ctx.conv_id, plan.resolved_question,
+                                       permission_version=ctx.permission_version)
                 else:
                     memory.business.commit(ctx.conv_id, plan.state)
         memory.conversation.append(ctx.conv_id, request.question, reply.content,

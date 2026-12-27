@@ -106,16 +106,11 @@ class AgentContext:
         """派生角色请求，复用根预算和授权。放宽限制或同角色换模型抛 ValueError。"""
         model = self.model if model is None else model
         execution = self.execution if execution is None else execution
-        if agent_name == self.agent_name and model != self.model:
-            raise ValueError("同一角色不可切换模型或模板")
-        if (model.timeout_seconds > self.llm_timeout or execution.max_attempts > self.max_attempts
-                or execution.sql_timeout > self.sql_timeout or execution.max_rows > self.max_rows):
-            raise ValueError("子请求不可放宽执行限制")
-        budget = self.budget
-        if deadline is not None:
-            budget = replace(budget, deadline=deadline)
-            if self.deadline is not None and deadline > self.deadline:
-                raise ValueError("子请求不可延长截止时间")
+        if not isinstance(model, ModelConfig) or not isinstance(execution, ExecutionConfig):
+            raise ValueError("子请求需要 ModelConfig 和 ExecutionConfig")
+        model.require_within(self.model, allow_identity_change=agent_name != self.agent_name)
+        execution.require_within(self.execution)
+        budget = self.budget if deadline is None else self.budget.with_deadline(deadline)
         child_id = uuid4().hex if request_id is None else request_id
         if child_id in (self.request_id, self.root_request_id):
             raise ValueError("子请求需要独立编号")

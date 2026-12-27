@@ -96,6 +96,8 @@ class SalesTool(Agent):
             else nullcontext({})
         )
         with tool_span as event:
+            previous_state = self.session.last_state
+            timed_out = False
             try:
                 reply = self.session.ask(
                     question,
@@ -112,9 +114,12 @@ class SalesTool(Agent):
                     if reply.startswith("|") or reply == "没有匹配记录":
                         reply = ""
             except (ValueError, RuntimeError, TimeoutError) as exc:
+                timed_out = isinstance(exc, TimeoutError)
                 reply, table = str(exc), None
             state = self.session.last_state
-            reason = state.stop_reason if state else "FAILED"
+            if state is previous_state:
+                state = None
+            reason = "TIMEOUT" if timed_out else (state.stop_reason if state else "FAILED")
             if state and state.decision:
                 self.warning |= state.decision.verdict == "error"
                 self.revised_unverified |= reason == "SUCCESS" and state.decision.verdict == "revise"
@@ -226,13 +231,6 @@ class MainAgent(Agent):
         sql_model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
         memory = self.session.memory
         turn = memory.conversation.next_turn(context.conv_id)
-        outcome = self._resolve(context, question, turn)
-        resolved = outcome.data
-        denied = outcome.status == "denied"
-        if outcome.status in ("need_clarification", "unsupported") or (
-                resolved and (resolved.intent == "cancel"
-                              or (resolved.state and resolved.state.is_followup))):
-            return self._direct(context, question, emit)
         pipeline = MiddlewarePipeline([
             TracingMiddleware(self.session.tracer),
             BudgetGuardMiddleware(clock=self.clock, max_tool_calls=4),
@@ -241,22 +239,44 @@ class MainAgent(Agent):
             LoopGuardMiddleware(),
         ])
         budget_guard = pipeline.get(BudgetGuardMiddleware)
+        preflight_timeout = None
+        denied = False
+        try:
+            budget_guard.check_budget(context)
+            outcome = self._resolve(context, question, turn)
+            budget_guard.check_budget(context)
+            resolved = outcome.data
+            denied = outcome.status == "denied"
+        except TimeoutError as exc:
+            preflight_timeout = exc
+        else:
+            if outcome.status in ("need_clarification", "unsupported") or (
+                    resolved and (resolved.intent == "cancel"
+                                  or (resolved.state and resolved.state.is_followup))):
+                return self._direct(context, question, emit)
         # 入口拒绝只保留根记录，等待耗时仍计入根。
         release_span = partial(self.session.tracer.span, context.request_id, "memory.release",
                                **context.trace_fields(), turn=turn)
         execution_scope = (
-            nullcontext() if denied
+            nullcontext() if denied or preflight_timeout is not None
             else memory.execution_scope(context, release_span=release_span)
         )
         with pipeline.around(
             context, "request", agent="MainAgent", queue_detail=not denied,
         ) as root, execution_scope:
-            if denied:
-                emit("ClarifierAgent", "权限拒绝")
+            if denied or preflight_timeout is not None:
+                try:
+                    if denied:
+                        budget_guard.check_budget(context)
+                        emit("ClarifierAgent", "权限拒绝")
+                        budget_guard.check_budget(context)
+                except TimeoutError as exc:
+                    preflight_timeout = exc
+                code = "TIMEOUT" if preflight_timeout is not None else "DENIED"
                 root.update(
-                    status="denied",
-                    error_code="DENIED",
-                    stop_reason="DENIED",
+                    status="failed" if code == "TIMEOUT" else "denied",
+                    error_code=code,
+                    stop_reason=code,
                     main_calls=0,
                     replans=0,
                     tool_calls=0,
@@ -265,8 +285,9 @@ class MainAgent(Agent):
                     probe_calls=0,
                     cache_hits=0,
                 )
-                memory.conversation.append(context.conv_id, question, "", "DENIED", request_id=context.request_id)
-                return dict(reply="仅允许查询已授权的订单和退款字段。", tools=[], main_calls=0,
+                memory.conversation.append(context.conv_id, question, "", code, request_id=context.request_id)
+                reply = str(preflight_timeout) if code == "TIMEOUT" else "仅允许查询已授权的订单和退款字段。"
+                return dict(reply=reply, tools=[], main_calls=0,
                             calls=0, executions=0)
 
             # 默认主模型包含完整销售规则。字段收紧时只提供当前授权描述。
@@ -282,6 +303,15 @@ class MainAgent(Agent):
             completed = False
             planned = False
             stop_reason = ""
+
+            def run_query(subquestion):
+                result = self.send(tool, subquestion)
+                if result["reason"] == "SUCCESS":
+                    budget_guard.check_budget(context)
+                # 子查询失败仍留在工具历史中，用于呈现故障和实际调用次数。
+                results.append(result)
+                return result
+
             try:
                 while True:
                     emit("MainAgent", "理解问题，选择是否调用工具" if not results else "根据工具结果继续分析")
@@ -329,17 +359,11 @@ class MainAgent(Agent):
                         report = calls[0][1]
                         emit("AgentTeam", "合并两个月的订单、实付、退款和净销售额，按实际结果计算")
 
-                        def _run_compare():
-                            res = self.send(tool, report)
-                            results.append(res)
-                            return res
-
                         result = pipeline.run_action(
                             context,
                             ActionCall("tool.compare_months", report, stage="tool.compare_months"),
-                            _run_compare,
+                            lambda: run_query(report),
                         )
-                        budget_guard.check_budget(context)
                         reply = result["reply"]
                         if "能力" in question or "介绍" in question:
                             reply = "我可以查询订单和退款、比较销售指标，并展示实际执行的 SQL。\n" + reply
@@ -358,17 +382,11 @@ class MainAgent(Agent):
                         raise BudgetExhaustedError("单轮最多调用四次查询工具，已停止。")
                     messages.append(message)
                     for cid, subquestion in calls:
-                        def _run_query(sq=subquestion):
-                            res = self.send(tool, sq)
-                            results.append(res)
-                            return res
-
                         result = pipeline.run_action(
                             context,
                             ActionCall("tool.query_sales", subquestion, stage="tool.query_sales"),
-                            _run_query,
+                            lambda: run_query(subquestion),
                         )
-                        budget_guard.check_budget(context)
                         if result["reason"] == "TIMEOUT":
                             raise TimeoutError(result["reply"] or "请求总时间预算已耗尽")
                         if result["reason"] != "SUCCESS":
@@ -377,12 +395,13 @@ class MainAgent(Agent):
                 budget_guard.check_budget(context)
                 if completed and results:
                     # 单条工具可补全根任务。多步规划没有唯一指标时，不继承末尾子查询。
+                    state = resolved.state if resolved else None
+                    if state is None and len(results) == 1 and not planned:
+                        state = self.session.last_state.business_state
                     with self.session.tracer.span(context.request_id, "memory.commit",
                                                   **context.trace_fields(), turn=turn):
+                        budget_guard.check_budget(context)
                         memory.topics.pop(context.conv_id, None)
-                        state = resolved.state if resolved else None
-                        if state is None and len(results) == 1 and not planned:
-                            state = self.session.last_state.business_state
                         if state is None or planned:
                             memory.business.clear(context.conv_id)
                         else:

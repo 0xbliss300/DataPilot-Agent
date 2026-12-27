@@ -28,6 +28,15 @@ class ModelConfig:
         if not self.timeout_seconds:
             raise ValueError("模型超时必须为正数")
 
+    def require_within(self, limit, *, allow_identity_change=False):
+        """校验模型配置和超时上限；跨角色可使用不同模型和提示模板。"""
+        if self.timeout_seconds > limit.timeout_seconds:
+            raise ValueError("模型超时超过上限")
+        if not allow_identity_change and (self.provider, self.model_version, self.prompt_version) != (
+            limit.provider, limit.model_version, limit.prompt_version
+        ):
+            raise ValueError("模型或提示版本不一致")
+
 
 @dataclass(frozen=True)
 class ExecutionConfig:
@@ -47,6 +56,13 @@ class ExecutionConfig:
         _number(self.sql_timeout, 0, 60, "SQL 超时")
         if not self.sql_timeout:
             raise ValueError("SQL 超时必须为正数")
+
+    def require_within(self, limit):
+        """校验 SQL 权限和执行上限，允许减少生成次数、执行时间与行数。"""
+        if (self.dialect != limit.dialect or self.read_only != limit.read_only
+                or self.max_attempts > limit.max_attempts or self.sql_timeout > limit.sql_timeout
+                or self.max_rows > limit.max_rows):
+            raise ValueError("SQL 执行配置超过限制")
 
 
 @dataclass(frozen=True)

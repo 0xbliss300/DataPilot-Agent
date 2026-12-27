@@ -1,6 +1,7 @@
 """生命周期中间件：追踪、预算、契约、动作权限预检、循环熔断与统一管道。"""
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 import inspect
 from inspect import getattr_static
 from time import monotonic
@@ -422,19 +423,24 @@ class MiddlewarePipeline:
         若前置守卫抛出 QueryDenied 且提供了 on_denied，则构造拒绝结果并执行 after_action，
         确保观察者与自定义中间件的钩子配对完整，同时绝不调用底层 runner。
         """
+        budget = self.get(BudgetGuardMiddleware)
         try:
             for m in self.middlewares:
                 _invoke_before_action(m, context, call)
         except QueryDenied as exc:
             if on_denied is None:
                 raise
-            output = on_denied(exc)
-            for m in reversed(self.middlewares):
-                _invoke_after_action(m, context, call, output)
-            return output
+            runner = partial(on_denied, exc)
+        if budget is not None:
+            budget.check_budget(context)
         output = runner()
+        # 同步动作返回后先核对截止时间，避免后置钩子消费已经逾期的成功结果。
+        if budget is not None:
+            budget.check_budget(context)
         for m in reversed(self.middlewares):
             _invoke_after_action(m, context, call, output)
+        if budget is not None:
+            budget.check_budget(context)
         return output
 
     def classify_error(self, context, stage: str, exc: BaseException) -> ErrorDecision:
