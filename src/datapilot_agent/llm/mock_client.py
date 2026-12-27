@@ -1,5 +1,6 @@
 """Only replay the fixed D1 case."""
 from .contracts import GenerateSQLRequest, GenerateSQLResponse
+from ..core.errors import ContractViolationError
 
 DEMO = GenerateSQLRequest(**{
     "request_id": "demo-001",
@@ -32,5 +33,5 @@ class MockLLMClient:
 
     def generate(self, request):
         if request != DEMO:
-            raise ValueError("INVALID_INPUT")
+            raise ContractViolationError("INVALID_INPUT")
         return GenerateSQLResponse(request.request_id, request.model_version, QUERY_B)

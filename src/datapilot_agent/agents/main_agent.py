@@ -7,15 +7,15 @@ import re
 from time import monotonic, perf_counter
 
 from ..action.clarify_action import ClarifyAction
+from ..action.executor import ActionExecutor
+from ..action.payloads import ClarifyInput
+from ..action.results import ClarifyResult
 from ..core.agent import Agent
-from ..core.errors import AgentError, BudgetExhaustedError
+from ..core.errors import AgentError
 from ..core.middleware import (
     ActionCall,
     BudgetGuardMiddleware,
-    ContractGuardMiddleware,
-    LoopGuardMiddleware,
     MiddlewarePipeline,
-    PermissionGuardMiddleware,
     TracingMiddleware,
 )
 from ..core.config import ModelConfig
@@ -203,21 +203,25 @@ class MainAgent(Agent):
         """按当前会话动态读取，重置后不会继续发送旧对话。"""
         return self.session.memory.conversation.messages(self.session.conv_id)
 
-    def _resolve(self, context, question, turn):
+    def _resolve(self, context, question, turn, pipeline):
         """只读判断是否已有确定性追问，持久化仍由最终执行的根请求负责。"""
+        action = ClarifyAction()
+        executor = ActionExecutor(pipeline)
+        executor.register(action, ClarifyInput, ClarifyResult)
         return ClarifierAgent.resolve(
-            lambda action, payload: action.run(context, payload),
-            ClarifyAction(), self.session.memory, context.conv_id, question,
+            partial(executor.execute, context, stage="memory.resolve"),
+            action, self.session.memory, context.conv_id, question,
             turn=turn, reference_date=context.reference_date, timezone=context.timezone,
             allowed_columns=self.session.schema.allowed_columns(), permission_version=context.permission_version,
         )
 
-    def _direct(self, context, question, emit):
+    def _direct(self, context, question, emit, clarification):
         """明确的补充条件交由单轮业务链路执行，沿用同一预算和原始用户问题。"""
         tool = SalesTool(self.session, emit, budget=context.budget, clock=self.clock)
         model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
         direct = replace(context, model=model, agent_name="sql_analyst", source=model.provider)
-        result = tool.receive(question, root_context=direct)
+        with self.session._reuse_clarification(direct, question, clarification):
+            result = tool.receive(question, root_context=direct)
         return dict(reply=result["reply"], tools=[result] if result["calls"] else [], main_calls=0,
                     calls=result["calls"], executions=result["executions"])
 
@@ -231,19 +235,18 @@ class MainAgent(Agent):
         sql_model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
         memory = self.session.memory
         turn = memory.conversation.next_turn(context.conv_id)
-        pipeline = MiddlewarePipeline([
-            TracingMiddleware(self.session.tracer),
-            BudgetGuardMiddleware(clock=self.clock, max_tool_calls=4),
-            ContractGuardMiddleware(),
-            PermissionGuardMiddleware(),
-            LoopGuardMiddleware(),
-        ])
+        pipeline = MiddlewarePipeline.with_defaults(
+            [TracingMiddleware(self.session.tracer)], clock=self.clock,
+            contract_guard=None, max_tool_calls=4,
+        )
         budget_guard = pipeline.get(BudgetGuardMiddleware)
         preflight_timeout = None
         denied = False
         try:
             budget_guard.check_budget(context)
-            outcome = self._resolve(context, question, turn)
+            resolution_started = self.session.tracer.clock()
+            outcome = self._resolve(context, question, turn, pipeline)
+            resolution_ended = self.session.tracer.clock()
             budget_guard.check_budget(context)
             resolved = outcome.data
             denied = outcome.status == "denied"
@@ -253,7 +256,7 @@ class MainAgent(Agent):
             if outcome.status in ("need_clarification", "unsupported") or (
                     resolved and (resolved.intent == "cancel"
                                   or (resolved.state and resolved.state.is_followup))):
-                return self._direct(context, question, emit)
+                return self._direct(context, question, emit, outcome)
         # 入口拒绝只保留根记录，等待耗时仍计入根。
         release_span = partial(self.session.tracer.span, context.request_id, "memory.release",
                                **context.trace_fields(), turn=turn)
@@ -290,6 +293,15 @@ class MainAgent(Agent):
                 return dict(reply=reply, tools=[], main_calls=0,
                             calls=0, executions=0)
 
+            # 预检决定由哪条链路持有根记录，成功进入主链路后补记实际解析时段。
+            with pipeline.around(
+                context, "memory.resolve", turn=turn, agent="MainAgent",
+                started_at=resolution_started, ended_at=resolution_ended,
+            ) as event:
+                merge_span = partial(pipeline.around, context, "memory.merge", turn=turn,
+                                     agent="MainAgent", started_at=resolution_ended, ended_at=resolution_ended)
+                ClarifierAgent.record_resolution(outcome, event, merge_span)
+
             # 默认主模型包含完整销售规则。字段收紧时只提供当前授权描述。
             schema = self.session.schema
             system = SYSTEM if schema.columns == SchemaResource.columns else (
@@ -315,8 +327,7 @@ class MainAgent(Agent):
             try:
                 while True:
                     emit("MainAgent", "理解问题，选择是否调用工具" if not results else "根据工具结果继续分析")
-                    if len(results) >= 4:
-                        raise BudgetExhaustedError("查询次数已达上限，仅展示已执行的结果。未查询的指标无法确认。")
+                    budget_guard.ensure_tool_capacity()
                     budget_guard.check_budget(context)
                     generation = context.child("main")
                     with self.session.tracer.span(
@@ -341,6 +352,7 @@ class MainAgent(Agent):
                             context=plan,
                             client_prompt=context.prompt_version,
                             clock=self.clock,
+                            prior_main_queries=budget_guard.tool_calls,
                         )
                         try:
                             reply = pipeline.run_action(
@@ -378,8 +390,8 @@ class MainAgent(Agent):
                         completed = True
                         emit("MainAgent", "回答完成")
                         break
-                    if len(results) + len(calls) > 4:
-                        raise BudgetExhaustedError("单轮最多调用四次查询工具，已停止。")
+                    # 同批工具须全部有预算，避免只执行模型本次选择的一部分查询。
+                    budget_guard.ensure_tool_capacity(len(calls))
                     messages.append(message)
                     for cid, subquestion in calls:
                         result = pipeline.run_action(

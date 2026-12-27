@@ -1,12 +1,14 @@
 """同步编排。每个请求只有一个生成预算，失败、超时与澄清均在这里统一终止。"""
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from time import monotonic
 from typing import Callable
 
 from .agent_runtime import AgentRuntime
-from .errors import AgentConfigurationError, BudgetExhaustedError
+from .context import AgentContext
+from .errors import AgentConfigurationError, BudgetExhaustedError, LoopDetectedError
 from .message import AgentMessage, AgentReviewInfo
 from .middleware import (
     BudgetGuardMiddleware,
@@ -29,8 +31,32 @@ from ..resource.stats import ResourceStats
 from ..resource.probe import ProbeResource
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
+from ..memory.session_memory import AgentMemory
 from ..resource.base import QueryDenied
 from ..verification.policy import Policy
+
+
+@dataclass
+class _ClarificationScope:
+    memory: AgentMemory
+    context: AgentContext
+    question: str
+    output: ActionOutput[ClarifyResult] | None
+
+
+_clarification_scope: ContextVar[_ClarificationScope | None] = ContextVar("_clarification_scope", default=None)
+
+
+@contextmanager
+def _reuse_clarification(memory, context, question, output):
+    """将主代理已授权的解析结果仅交给对应的直接 SQL 请求。"""
+    scope = _ClarificationScope(memory, context, question, output)
+    token = _clarification_scope.set(scope)
+    try:
+        yield
+    finally:
+        scope.output = None
+        _clarification_scope.reset(token)
 
 
 @dataclass(frozen=True)
@@ -63,6 +89,9 @@ class AgentTeam:
         self.item_id = config.item_id
         self.clock = clock or config.clock
         self.pipeline = analyst.pipeline
+        self.loop_guard = self.pipeline.get(LoopGuardMiddleware)
+        if self.loop_guard is None:
+            raise AgentConfigurationError("SQL 流程缺少循环熔断中间件")
         if config.policy is not None and config.policy.config != self.context.verification:
             raise AgentConfigurationError("复查策略与上下文不一致")
 
@@ -187,22 +216,19 @@ class AgentTeam:
         ctx = self.context
         schema = getattr(self.agent.action.resource, "schema", None)
         with self.span("memory.resolve", turn=turn) as event:
-            outcome = ClarifierAgent.resolve(
-                self._run_action, self.clarify, self.agent.memory, ctx.conv_id, request.question,
-                turn=turn, reference_date=ctx.reference_date, timezone=ctx.timezone,
-                allowed_columns=schema.allowed_columns() if schema else None,
-                permission_version=ctx.permission_version,
-            )
-            event["status"] = outcome.status.value
-            plan = outcome.data
-            if plan:
-                if plan.missing_fields:
-                    event["missing_fields"] = plan.missing_fields
-                state = plan.pending.state if plan.pending else plan.state
-                if state:
-                    with self.span("memory.merge", turn=turn) as merge:
-                        for kind in ("explicit", "inherited", "derived"):
-                            merge[kind + "_fields"] = [s.field for s in state.sources if s.kind == kind]
+            outcome = None
+            scope = _clarification_scope.get()
+            if (scope is not None and scope.memory is self.agent.memory and scope.context is ctx
+                    and scope.question == request.question):
+                outcome, scope.output = scope.output, None
+            if outcome is None:
+                outcome = ClarifierAgent.resolve(
+                    self._run_action, self.clarify, self.agent.memory, ctx.conv_id, request.question,
+                    turn=turn, reference_date=ctx.reference_date, timezone=ctx.timezone,
+                    allowed_columns=schema.allowed_columns() if schema else None,
+                    permission_version=ctx.permission_version,
+                )
+            ClarifierAgent.record_resolution(outcome, event, partial(self.span, "memory.merge", turn=turn))
         return outcome
 
     def _finish(self, request, plan, reply, turn):
@@ -246,6 +272,7 @@ class AgentTeam:
         memory, ctx = self.agent.memory, self.context
         turn = memory.conversation.next_turn(ctx.conv_id)
         self.state.seen_failures = memory.execution.failures(ctx)
+        self.loop_guard.bind_failures(self.state.seen_failures)
         root_stage = "sql.request" if self._is_nested() else "request"
         with self.span(root_stage, agent="AgentTeam") as root:
             db = self.agent.action.resource
@@ -357,7 +384,7 @@ class AgentTeam:
 
     def _generate(self, request, *, raw=False):
         agent, state = self.agent, self.state
-        loop_guard = self.pipeline.get(LoopGuardMiddleware)
+        loop_guard = self.loop_guard
         while True:
             self._check_budget()
             state.attempt = request.attempt
@@ -426,11 +453,7 @@ class AgentTeam:
                             warnings = verification.warning_codes
                         decision = state.decision
                         state.risk_tags = decision.risk.tags
-                        repeated = (
-                            loop_guard.has_failure(candidate_sql, decision.code)
-                            if loop_guard is not None
-                            else (candidate_sql.strip(), decision.code) in state.seen_failures
-                        )
+                        repeated = loop_guard.has_failure(candidate_sql, decision.code)
                         if not fresh:
                             reason = "ALREADY_VERIFIED" if repeated else "REVISED_UNVERIFIED"
                             VerifierAgent.skipped(self.span, self.policy.strategy, reason)
@@ -457,26 +480,18 @@ class AgentTeam:
 
                 # 只有可修复错误才能进入下一轮。由 AgentTeam 与 LoopGuard 统一决定修订和重复错误终止。
                 self._check_budget()
-                key = candidate_sql.strip(), review.code
                 attempt["error_code"] = review.code
-                if loop_guard is not None:
-                    try:
-                        loop_guard.check_failure(candidate_sql, review.code)
-                    except RuntimeError:
-                        state.stop_reason = "REPEATED_ERROR"
-                        state.stage = "FAILED"
-                        raise
-                elif key in state.seen_failures:
+                try:
+                    loop_guard.check_failure(candidate_sql, review.code)
+                except LoopDetectedError:
                     state.stop_reason = "REPEATED_ERROR"
                     state.stage = "FAILED"
-                    raise RuntimeError("重复生成相同 SQL 和错误，已停止")
+                    raise
                 if state.attempt >= self.context.max_attempts:
                     state.stop_reason = "BUDGET_EXHAUSTED"
                     state.stage = "FAILED"
                     raise BudgetExhaustedError("查询未通过检查，请换个问法")
-                if loop_guard is not None:
-                    loop_guard.record_failure(candidate_sql, review.code)
-                state.seen_failures.add(key)
+                loop_guard.record_failure(candidate_sql, review.code)
                 state.feedback = dict(previous_sql=candidate_sql, code=review.code, hint=hint)
                 attempt["status"] = "retry"
                 request = replace(request, attempt=state.attempt + 1, feedback=state.feedback)

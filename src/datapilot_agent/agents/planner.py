@@ -8,7 +8,7 @@ from time import monotonic
 from uuid import uuid4
 
 from ..core.agent import Agent
-from ..core.errors import BudgetExhaustedError, ContractViolationError
+from ..core.errors import ContractViolationError
 from ..llm.errors import ModelServiceError
 from ..core.budget import TimeBudget
 from ..core.config import ModelConfig
@@ -16,9 +16,8 @@ from ..core.context import AgentContext
 from ..core.middleware import (
     ActionCall,
     BudgetGuardMiddleware,
-    ContractGuardMiddleware,
     MiddlewarePipeline,
-    PermissionGuardMiddleware,
+    ModelContractGuard,
     extract_usage,
     stage_budget,
 )
@@ -29,6 +28,7 @@ FIELDS = {
     "refunds": ("退款金额", "SUM(COALESCE(t.r,0))"),
     "paid": ("实付金额", "SUM(o.paid_cents)"),
 }
+MAX_PLAN_QUERIES = 8
 
 
 def month_index(value):
@@ -45,7 +45,7 @@ def complete(client, messages, context, clock, event, *, tools, client_prompt):
     """主模型与重规划共用调用保护。旧版客户端不接收 timeout 时仍检查返回时刻。"""
     def validate():
         try:
-            ContractGuardMiddleware.validate_client_identity(context, client, client_prompt=client_prompt)
+            ModelContractGuard.validate_client_identity(context, client, client_prompt=client_prompt)
         except ContractViolationError:
             event["error_code"] = "MODEL_MISMATCH"
             raise
@@ -90,7 +90,10 @@ class PlannerAgent(Agent):
         prompt_version="planner-v1",
         context=None,
         client_prompt=None,
+        prior_main_queries=0,
     ):
+        if type(prior_main_queries) is not int or not 0 <= prior_main_queries <= MAX_PLAN_QUERIES:
+            raise ValueError("已执行的主查询次数必须是 0 至 8 的整数")
         self.client, self.tool, self.emit, self.results = client, tool, emit, results
         self.replans = 0
         self.tracer = tracer or getattr(getattr(tool, "session", None), "tracer", None)
@@ -127,11 +130,10 @@ class PlannerAgent(Agent):
         if cutoff is not None and (context.deadline is None or cutoff < context.deadline):
             context = replace(context, budget=context.budget.with_deadline(cutoff))
         self.context = context
-        self.pipeline = MiddlewarePipeline([
-            BudgetGuardMiddleware(clock=self.clock, max_tool_calls=8),
-            ContractGuardMiddleware(),
-            PermissionGuardMiddleware(),
-        ])
+        # 本轮已执行的主查询计入计划的八次限制，结果列表可以由调用方复用。
+        self.pipeline = MiddlewarePipeline.with_defaults(
+            clock=self.clock, contract_guard=None, max_tool_calls=MAX_PLAN_QUERIES - prior_main_queries,
+        )
         self._budget_guard = self.pipeline.get(BudgetGuardMiddleware)
 
     def _span(self, stage, **extra):
@@ -142,6 +144,8 @@ class PlannerAgent(Agent):
 
     def receive(self, plan):
         """接收主模型选择的指标顺序，保留成功步骤，失败时仅调整未完成任务。"""
+        self.pipeline.reset()
+        self.replans = 0
         memory = getattr(getattr(self.tool, "session", None), "memory", None)
         execution_scope = (
             memory.execution_scope(self.context, release_span=partial(self._span, "memory.release"))
@@ -191,8 +195,6 @@ class PlannerAgent(Agent):
             return reply
 
     def query(self, key, months, alternate=False):
-        if len(self.results) >= 8:
-            raise BudgetExhaustedError("已达八次计划查询上限，未完成的指标无法确认。")
         self._budget_guard.check_budget(self.context)
         label, expr = FIELDS[key]
         dates = ",".join(f"'{m}'" for m in months)
@@ -239,6 +241,7 @@ class PlannerAgent(Agent):
         if self.replans >= 2:
             return None
         self.context.budget.check(self.clock())
+        self._budget_guard.ensure_tool_capacity()
         reason = self.results[-1]["reason"]
         if reason == "SUCCESS":
             reason = "列数、数值或月份覆盖不符"
@@ -263,6 +266,8 @@ class PlannerAgent(Agent):
                 raise RuntimeError("主模型未返回有效的重新规划策略。")
             gen["replan_strategy"] = strategy
         if strategy == "SPLIT" and len(months) > 1:
+            # 只有两个子区间都能查询时才执行拆分，避免仅完成其中一段。
+            self._budget_guard.ensure_tool_capacity(2)
             self.emit("PlannerAgent", "新计划 · 拆分为两个时间段，再合并结果")
             mid = len(months)//2
             left = self.query(key, months[:mid], True)

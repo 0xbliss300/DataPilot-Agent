@@ -5,7 +5,7 @@ from typing import Protocol
 
 from .agent_runtime import AgentRuntime
 from .errors import AgentBindingError, AgentReviewError, ContractViolationError
-from .middleware import BudgetGuardMiddleware, extract_usage, stage_budget
+from .middleware import BudgetGuardMiddleware, ModelContractGuard, extract_usage, stage_budget
 from ..action.executor import ActionExecutor
 
 
@@ -50,10 +50,9 @@ class SingleActionWorkflow:
 
     def _check_identity(self):
         ctx, client = self.context, self.agent.client
-        if (getattr(client, "provider", None) != ctx.provider
-                or getattr(client, "model", None) != ctx.model_version
-                or getattr(client, "prompt_version", None) != ctx.prompt_version):
-            raise ContractViolationError("MODEL_MISMATCH")
+        ModelContractGuard.validate_client_identity(
+            ctx, client, client_prompt=ctx.prompt_version, allow_missing=False,
+        )
 
     def _think(self, request, root):
         with self._span("agent.thinking") as event:

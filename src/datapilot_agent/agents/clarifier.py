@@ -7,6 +7,21 @@ class ClarifierAgent:
     denied = staticmethod(is_denied_question)
 
     @staticmethod
+    def record_resolution(outcome, event, merge_span):
+        """记录澄清状态和条件来源字段，避免采集业务值。"""
+        event["status"] = outcome.status.value
+        plan = outcome.data
+        if plan is None:
+            return
+        if plan.missing_fields:
+            event["missing_fields"] = plan.missing_fields
+        state = plan.pending.state if plan.pending else plan.state
+        if state is not None:
+            with merge_span() as merge:
+                for kind in ("explicit", "inherited", "derived"):
+                    merge[kind + "_fields"] = [s.field for s in state.sources if s.kind == kind]
+
+    @staticmethod
     def resolve(execute, action, memory, conv_id, question, *, turn=0, reference_date=None,
                 timezone="Asia/Shanghai", allowed_columns=None, permission_version="orders-refunds-v1"):
         """按会话读取条件，交给澄清动作复核本轮权限并返回候选决策。"""

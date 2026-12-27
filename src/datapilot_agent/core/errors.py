@@ -162,21 +162,23 @@ def classify_exception(
     return ErrorDecision(code, CATEGORIES[code], status, retryable)
 
 
-def _notify_middleware(
-    exc: BaseException,
-    context,
-    stage: str,
-    middleware,
-    notified: dict[int, ErrorDecision] | set[int] | None,
-) -> str | None:
-    """按异常对象 ID 去重，通知中间件 on_error 并返回首个合法错误码。"""
-    if not middleware:
-        return None
-    if isinstance(notified, set):
-        exc_id = id(exc)
-        if exc_id in notified:
-            return None
-        notified.add(exc_id)
+@dataclass(frozen=True, eq=False)
+class _ExceptionIdentity:
+    """以对象身份去重，不受自定义异常的相等性和可哈希性影响。"""
+
+    exc: BaseException
+
+    def __hash__(self):
+        return id(self.exc)
+
+    def __eq__(self, other):
+        if not isinstance(other, _ExceptionIdentity):
+            return NotImplemented
+        return self.exc is other.exc
+
+
+def _notify_middleware(exc, context, stage, middleware) -> str | None:
+    """按管道顺序通知所有中间件，并返回首个合法错误码。"""
     found: str | None = None
     for item in middleware:
         raw = _as_str(item.on_error(context, stage, exc))
@@ -191,29 +193,27 @@ def classify_error(
     context=None,
     stage: str = "",
     middleware=(),
-    notified: dict[int, ErrorDecision] | set[int] | None = None,
+    notified: dict[int, tuple[BaseException, ErrorDecision]] | set[_ExceptionIdentity] | None = None,
 ) -> ErrorDecision:
-    """按严格优先级对异常分类，并按 notified 防止嵌套 Span 重复通知中间件。
+    """分类异常，避免嵌套 Span 重复通知中间件。
 
-    notified 传入 dict 时缓存 ErrorDecision，确保内外层拿到的分类结果一致；
-    传入 set 时保持仅去重 on_error 通知的兼容行为。
-
-    优先级：
-    1. 超时（TimeoutError/QueryTimeout/httpx.TimeoutException）-> TIMEOUT（不可降级）
-    2. 权限拒绝（PermissionError/QueryDenied）-> DENIED（不可降级）
-    3. 结构化异常（AgentError/ModelServiceError）的合法 code
-    4. 中间件 on_error 返回的合法错误码
-    5. 网络/HTTP/SQL 已知异常映射
-    6. RuntimeError -> RUNTIME_ERROR，其余 -> INTERNAL_ERROR
+    dict 缓存分类结果，使内外层 Span 一致。set 只缓存中间件通知。
+    两者都持有异常对象，防止解释器在请求内复用已释放对象的 ID。
     """
-    exc_id = id(exc)
-    if isinstance(notified, dict) and exc_id in notified:
-        return notified[exc_id]
+    if isinstance(notified, dict):
+        cached = notified.get(id(exc))
+        if cached is not None and cached[0] is exc:
+            return cached[1]
+    if isinstance(notified, set) and middleware:
+        identity = _ExceptionIdentity(exc)
+        if identity in notified:
+            middleware = ()
+        else:
+            notified.add(identity)
 
-    mw_code = _notify_middleware(exc, context, stage, middleware, notified)
-
+    mw_code = _notify_middleware(exc, context, stage, middleware)
     decision = classify_exception(exc, stage=stage, middleware_code=mw_code)
 
     if isinstance(notified, dict):
-        notified[exc_id] = decision
+        notified[id(exc)] = (exc, decision)
     return decision

@@ -3,7 +3,6 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 import inspect
-from inspect import getattr_static
 from time import monotonic
 from typing import Any
 
@@ -16,26 +15,23 @@ from .errors import (
     LoopDetectedError,
     classify_error,
 )
-from .sql_precheck import is_denied_question, precheck_sql
-from ..action.payloads import ClarifyInput, SQLInput, VerifyInput
-from ..resource.base import QueryDenied
-from ..resource.schema import SchemaResource
-from ..action.tool_action import ToolInput
+from ..resource.errors import QueryDenied
 
-ALLOWED_ACTIONS = frozenset({
-    "clarify",
-    "sql",
-    "verify",
-    "render",
-    "monthly",
-    "tool.query_sales",
-    "tool.compare_months",
-    "tool.plan_monthly",
-    "tool.invoke",
-})
+__all__ = [
+    "ALLOWED_ACTIONS", "ActionCall", "AgentMiddleware", "BudgetGuardMiddleware",
+    "ContractGuardMiddleware", "LoopGuardMiddleware", "MiddlewarePipeline", "ModelContractGuard",
+    "PermissionGuardMiddleware", "TracingMiddleware", "extract_usage", "request_span", "stage_budget",
+]
 
-# 限制包含敏感文本的参数只能走对应的权限检查，避免借渲染等动作跳过预检。
-_GUARDED_INPUTS = {ToolInput: "tool.invoke", SQLInput: "sql", VerifyInput: "verify", ClarifyInput: "clarify"}
+_DEFAULT_CONTRACT_GUARD = object()
+
+
+def __getattr__(name):
+    # 旧路径仍提供 SQL 守卫。仅通用钩子的调用方无需加载 SQL 权限策略。
+    if name in ("ALLOWED_ACTIONS", "ContractGuardMiddleware", "PermissionGuardMiddleware"):
+        from . import sql_guards
+        return getattr(sql_guards, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -64,20 +60,26 @@ def _accepts_two_args(fn) -> bool:
     return len(positional) == 2
 
 
-def _invoke_before_action(middleware, context, call: ActionCall) -> None:
-    fn = middleware.before_action
-    if _accepts_two_args(fn):
-        fn(context, call)
-    else:
-        fn(context, call.name, call.payload)
+class _ActionHook:
+    """缓存管道内的签名适配，允许调用方随后替换钩子。"""
 
+    def __init__(self, middleware, name):
+        self.middleware = middleware
+        self.name = name
+        self._update(getattr(middleware, name))
 
-def _invoke_after_action(middleware, context, call: ActionCall, output) -> None:
-    fn = middleware.after_action
-    if _accepts_two_args(fn):
-        fn(context, call)
-    else:
-        fn(context, call.name, output)
+    def _update(self, fn):
+        self.identity = getattr(fn, "__func__", fn)
+        self.accepts_call = _accepts_two_args(fn)
+
+    def __call__(self, context, call, value):
+        fn = getattr(self.middleware, self.name)
+        if getattr(fn, "__func__", fn) is not self.identity:
+            self._update(fn)
+        if self.accepts_call:
+            fn(context, call)
+        else:
+            fn(context, call.name, value)
 
 
 @contextmanager
@@ -172,6 +174,8 @@ class BudgetGuardMiddleware(AgentMiddleware):
     priority: int = 20
 
     def __init__(self, clock=None, max_tool_calls: int | None = None):
+        if max_tool_calls is not None and (type(max_tool_calls) is not int or max_tool_calls < 0):
+            raise ValueError("工具调用上限必须是非负整数或 None")
         self._clock = clock
         self.max_tool_calls = max_tool_calls
         self.tool_calls = 0
@@ -199,9 +203,15 @@ class BudgetGuardMiddleware(AgentMiddleware):
         if action == "verify":
             context.stage_timeout(context.sql_timeout, now=self._now())
         if action.startswith("tool."):
-            if self.max_tool_calls is not None and self.tool_calls >= self.max_tool_calls:
-                raise BudgetExhaustedError("查询次数已达上限，仅展示已执行的结果。未查询的指标无法确认。")
+            self.ensure_tool_capacity()
             self.tool_calls += 1
+
+    def ensure_tool_capacity(self, count: int = 1) -> None:
+        """检查是否还能执行 count 个工具动作，超过上限则抛出预算异常，不改变计数。"""
+        if type(count) is not int or count < 0:
+            raise ValueError("工具调用次数必须是非负整数")
+        if self.max_tool_calls is not None and self.tool_calls + count > self.max_tool_calls:
+            raise BudgetExhaustedError("查询次数已达上限，仅展示已执行的结果。未查询的指标无法确认。")
 
     def after_action(self, context, action, output):
         context.budget.check(self._now())
@@ -209,15 +219,11 @@ class BudgetGuardMiddleware(AgentMiddleware):
     def after(self, context, response):
         context.budget.check(self._now())
 
-    def on_error(self, context, stage, exc):
-        if isinstance(exc, ValueError) and str(exc) == "Budget exceeded":
-            return "BUDGET_EXHAUSTED"
-        return None
-
 
 class ModelContractGuard(AgentMiddleware):
     """通用生成契约只核对身份和终态，具体响应类型由角色检查。"""
     priority = 30
+    response_error_message = ""
 
     def before(self, context, request):
         if (getattr(request, "request_id", None) != context.request_id
@@ -225,104 +231,30 @@ class ModelContractGuard(AgentMiddleware):
             raise ContractViolationError("INVALID_INPUT")
 
     def after(self, context, response):
+        self._check_response_identity(context, response)
+        self._check_finish_reason(response)
+
+    def _check_response_identity(self, context, response):
         if (getattr(response, "request_id", None) != context.request_id
                 or getattr(response, "model_version", None) != context.model_version
                 or getattr(response, "source", None) != context.source):
-            raise ContractViolationError("INVALID_RESPONSE")
+            raise ContractViolationError("INVALID_RESPONSE", self.response_error_message)
+
+    @staticmethod
+    def _check_finish_reason(response):
         if getattr(response, "finish_reason", None) != "stop":
             raise ContractViolationError("TRUNCATED")
 
-
-class ContractGuardMiddleware(AgentMiddleware):
-    """校验生成请求/响应契约及模型/策略身份绑定，防止配置漂移。"""
-
-    priority: int = 30
-
-    def before(self, context, request):
-        if (type(getattr(request, "attempt", None)) is not int
-                or request.request_id != context.request_id or request.model_version != context.model_version
-                or request.dialect != context.dialect or not request.schema or not request.rules
-                or (request.attempt == 1) != (request.feedback is None)):
-            raise ContractViolationError("INVALID_INPUT")
-
-    def after(self, context, response):
-        if getattr(response, "finish_reason", None) != "stop":
-            raise ContractViolationError("TRUNCATED")
-        if (getattr(response, "request_id", None) != context.request_id
-                or getattr(response, "model_version", None) != context.model_version
-                or not isinstance(getattr(response, "sql", None), str)
-                or not response.sql.strip() or getattr(response, "source", None) != context.source):
-            raise ContractViolationError("INVALID_RESPONSE", "Invalid generation response")
-
     @staticmethod
-    def validate_sql_bindings(context, client, policy) -> None:
-        """在实际使用前核对 SQL 客户端与复查策略，兼容不声明版本的旧回放客户端。"""
-        for key, expected in (("provider", context.provider), ("model", context.model_version),
-                              ("prompt_version", context.prompt_version)):
-            # 避免触发旧客户端 __getattr__ 动态生成不存在的身份属性。
-            if getattr_static(client, key, None) is not None and getattr(client, key) != expected:
-                raise ContractViolationError("INVALID_INPUT")
-        cfg = context.verification
-        if ((policy.strategy, policy.threshold, policy.ratio)
-                != (cfg.strategy, cfg.risk_threshold, cfg.probe_budget_ratio)
-                or (cfg.seed is not None and policy.config.seed != cfg.seed)):
-            raise ValueError("复查策略与上下文不一致")
-
-    @staticmethod
-    def validate_client_identity(context, client, *, client_prompt: str) -> None:
-        """核对主模型/规划模型客户端身份与上下文绑定一致。"""
-        if (getattr(client, "provider", "openai") != context.provider
-                or getattr(client, "model", "unknown") != context.model_version
-                or getattr(client, "prompt_version", client_prompt) != client_prompt):
+    def validate_client_identity(context, client, *, client_prompt: str, allow_missing: bool = True) -> None:
+        """核对模型客户端身份。旧编排允许未声明身份的客户端使用原有默认值。"""
+        provider = "openai" if allow_missing else None
+        model = "unknown" if allow_missing else None
+        prompt = client_prompt if allow_missing else None
+        if (getattr(client, "provider", provider) != context.provider
+                or getattr(client, "model", model) != context.model_version
+                or getattr(client, "prompt_version", prompt) != client_prompt):
             raise ContractViolationError("MODEL_MISMATCH")
-
-    def on_error(self, context, stage, exc):
-        if isinstance(exc, RuntimeError) and str(exc) == "MODEL_MISMATCH":
-            return "MODEL_MISMATCH"
-        if isinstance(exc, ValueError):
-            text = str(exc)
-            if text in ("INVALID_INPUT", "TRUNCATED"):
-                return text
-            if text == "Invalid generation response":
-                return "INVALID_RESPONSE"
-        return None
-
-
-class PermissionGuardMiddleware(AgentMiddleware):
-    """调用资源前检查动作、自然语言越权与只读 SQL 权限。SQLite 授权回调作为兜底防线继续保留。"""
-
-    priority: int = 40
-
-    def __init__(self, *, allowed_actions=ALLOWED_ACTIONS, allowed_tables=None, policy=None):
-        self.policy = policy
-        self.allowed_actions = frozenset(allowed_actions)
-        self.allowed_tables = frozenset(
-            SchemaResource.columns if allowed_tables is None else allowed_tables
-        )
-
-    def before_action(self, context, action, payload):
-        if action not in self.allowed_actions:
-            raise QueryDenied(f"动作未获授权：{action}")
-        # 老调用者可直接传文本。结构化输入必须与动作匹配，字段类型异常一律拒绝。
-        guarded_action = _GUARDED_INPUTS.get(type(payload))
-        if guarded_action is not None and guarded_action != action:
-            raise QueryDenied("动作与参数类型不匹配")
-        if action in ("sql", "verify"):
-            sql = payload.sql if guarded_action else payload
-            if type(sql) is not str:
-                raise QueryDenied("SQL 动作参数类型错误")
-            tables = self.allowed_tables
-            if self.policy is not None:
-                tables = tables & self.policy.allowed_tables
-            precheck_sql(sql, allowed_tables=tables,
-                         allowed_functions=self.policy.allowed_functions if self.policy else None)
-        if action in ("clarify", "tool.query_sales", "tool.compare_months"):
-            if guarded_action == "clarify":
-                payload = payload.question
-            if type(payload) is not str:
-                raise QueryDenied("问题参数类型错误")
-            if is_denied_question(payload):
-                raise QueryDenied("仅允许查询已授权的订单和退款字段。")
 
 
 class LoopGuardMiddleware(AgentMiddleware):
@@ -331,8 +263,13 @@ class LoopGuardMiddleware(AgentMiddleware):
     priority: int = 50
 
     def __init__(self):
-        self.seen_failures: set[tuple[str, str]] = set()
+        self._local_failures: set[tuple[str, str]] = set()
+        self.seen_failures = self._local_failures
         self.seen_actions: set[tuple[str, str]] = set()
+
+    def bind_failures(self, failures: set[tuple[str, str]]) -> None:
+        """使用本次运行已有的失败集合，由调用方持有和清理。"""
+        self.seen_failures = failures
 
     def before_action(self, context, action, payload):
         if action in ("tool.query_sales", "tool.compare_months") and isinstance(payload, str):
@@ -356,7 +293,8 @@ class LoopGuardMiddleware(AgentMiddleware):
 
     def reset(self) -> None:
         """清理请求级熔断状态，避免跨请求串扰。"""
-        self.seen_failures.clear()
+        self._local_failures.clear()
+        self.seen_failures = self._local_failures
         self.seen_actions.clear()
 
 
@@ -367,7 +305,9 @@ class MiddlewarePipeline:
         self.middlewares: tuple[AgentMiddleware, ...] = tuple(
             sorted(middlewares, key=lambda m: getattr(m, "priority", 60))
         )
-        self._notified: dict[int, ErrorDecision] = {}
+        self._before_action_hooks = tuple(_ActionHook(m, "before_action") for m in self.middlewares)
+        self._after_action_hooks = tuple(_ActionHook(m, "after_action") for m in reversed(self.middlewares))
+        self._notified: dict[int, tuple[BaseException, ErrorDecision]] = {}
 
     @classmethod
     def with_defaults(
@@ -376,10 +316,14 @@ class MiddlewarePipeline:
         *,
         clock=None,
         include_loop: bool = True,
-        contract_guard=ContractGuardMiddleware,
+        contract_guard=_DEFAULT_CONTRACT_GUARD,
         max_tool_calls: int | None = None,
     ) -> "MiddlewarePipeline":
         """补齐缺失的内置守卫并按优先级稳定排序。"""
+        from .sql_guards import ContractGuardMiddleware, PermissionGuardMiddleware
+
+        if contract_guard is _DEFAULT_CONTRACT_GUARD:
+            contract_guard = ContractGuardMiddleware
         items = list(middleware)
         if not any(isinstance(m, BudgetGuardMiddleware) for m in items):
             items.append(BudgetGuardMiddleware(clock=clock, max_tool_calls=max_tool_calls))
@@ -425,8 +369,8 @@ class MiddlewarePipeline:
         """
         budget = self.get(BudgetGuardMiddleware)
         try:
-            for m in self.middlewares:
-                _invoke_before_action(m, context, call)
+            for hook in self._before_action_hooks:
+                hook(context, call, call.payload)
         except QueryDenied as exc:
             if on_denied is None:
                 raise
@@ -437,14 +381,14 @@ class MiddlewarePipeline:
         # 同步动作返回后先核对截止时间，避免后置钩子消费已经逾期的成功结果。
         if budget is not None:
             budget.check_budget(context)
-        for m in reversed(self.middlewares):
-            _invoke_after_action(m, context, call, output)
+        for hook in self._after_action_hooks:
+            hook(context, call, output)
         if budget is not None:
             budget.check_budget(context)
         return output
 
     def classify_error(self, context, stage: str, exc: BaseException) -> ErrorDecision:
-        """委托 core/errors.py 进行单一源异常分类，并按异常对象 ID 去重通知。"""
+        """委托 core/errors.py 进行单一源异常分类，并按异常对象身份去重通知。"""
         return classify_error(
             exc,
             context=context,

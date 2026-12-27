@@ -33,7 +33,7 @@ class ModelIdentity:
             raise ValueError
         for key in ("model", "model_version"):
             if key in payload and payload[key] != expected:
-                raise RuntimeError("MODEL_MISMATCH")
+                raise ModelServiceError("MODEL_MISMATCH", "MODEL_MISMATCH")
         self._verified.set("model" in payload or "model_version" in payload)
 
 

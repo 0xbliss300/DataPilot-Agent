@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from .action import ToolAction, ToolInput
 from .agents.date_agent import ToolAgent
-from .core.team import SQLWorkflowConfig
+from .core.team import SQLWorkflowConfig, _reuse_clarification
 from .action.render_action import RenderAction
 from .action.sql_action import SQLAction
 from .agents.sql_analyst import SQLAnalystAgent
@@ -197,6 +197,10 @@ class ChatSession:
             return agent.receive(ToolInput(name, arguments))
         finally:
             self.last_state = agent.state
+
+    def _reuse_clarification(self, context, question, output):
+        """将主代理已经授权的解析结果仅交给对应的直接 SQL 请求。"""
+        return _reuse_clarification(self.memory, context, question, output)
 
     def ask(self, question, *, observer=None, turn_cache=None, emit=None, item_id=None,
             deadline=None, context=None, clock=None):
