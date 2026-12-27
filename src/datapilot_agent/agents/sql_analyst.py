@@ -1,10 +1,10 @@
 """SQL 角色拥有特定模型协议及查询动作，协作顺序交给 AgentTeam。"""
 from copy import copy
-from inspect import Parameter, signature
 
 from ..action.payloads import SQLInput
 from ..action.render_action import RenderAction
 from ..action.sql_action import SQLAction
+from ..core.agent_runtime import AgentRuntime
 from ..core.base_agent import ConversableAgent
 from ..core.errors import AgentBindingError
 from ..core.message import AgentMessage, AgentReviewInfo
@@ -62,20 +62,9 @@ class SQLAnalystAgent(ConversableAgent[GenerateSQLRequest, AgentMessage]):
                 or self.action.name != "sql" or self.renderer.name != "render"):
             raise AgentBindingError("需要同一记忆绑定的 SQL 查询动作和渲染动作")
         # 固定回放没有网络超时参数，外层仍复查阶段耗时。正式客户端必须接收超时。
-        try:
-            generate = signature(self.client.generate)
-            params = generate.parameters
-        except (ValueError, TypeError) as exc:
-            raise AgentBindingError("无法识别模型调用协议") from exc
-        self._timed = (any(p.kind == Parameter.VAR_KEYWORD for p in params.values())
-                       or ("timeout" in params and params["timeout"].kind != Parameter.POSITIONAL_ONLY))
-
-        if not self._timed and getattr(self.client, "requires_timeout", False) is True:
-            raise AgentBindingError("在线 SQL 客户端必须接收 timeout")
-        try:
-            generate.bind(object(), **({"timeout": 1} if self._timed else {}))
-        except TypeError as exc:
-            raise AgentBindingError("模型调用签名与生成协议不符") from exc
+        self._timed = AgentRuntime.validate_generate(
+            self.client.generate, allow_untimed=getattr(self.client, "requires_timeout", False) is not True,
+        )
 
     def create_workflow(self):
         return AgentTeam(self, config=self.workflow_config)

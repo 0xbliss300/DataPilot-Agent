@@ -15,8 +15,6 @@ from .middleware import (
     ContractGuardMiddleware,
     LoopGuardMiddleware,
     TracingMiddleware,
-    extract_usage,
-    stage_budget,
 )
 from .state import RunState
 from .sql_action_bindings import bind_sql_actions
@@ -321,6 +319,11 @@ class AgentTeam:
                     reply = self._monthly_reply(request, plan)
                 else:
                     reply = self._generate(replace(request, question=question))
+                self.state.stage = "FINALIZE"
+                with self.span("agent.finalize", agent="SQLAnalystAgent"):
+                    reply = AgentRuntime.run_finalize(self.agent, reply, check_budget=self._check_budget)
+                    if type(reply) is not AgentMessage or type(reply.content) is not str or not reply.content.strip():
+                        raise ContractViolationError("INVALID_RESPONSE", "SQL 最终回复必须是含非空内容的 AgentMessage")
                 self.state.stage = "DONE"
                 self.state.stop_reason = "SUCCESS"
                 return self._finish(request, plan, reply, turn)
@@ -385,7 +388,61 @@ class AgentTeam:
                           else "候选不可用或与核对结果不符，采用固定查询兜底")
             return reply
 
+    def _think(self, request):
+        self.pipeline.before(self.context, request)
+        with self.span("llm.generate", agent="SQLAnalystAgent", input_tokens=None,
+                       executed=False, output_tokens=None) as event:
+            def on_start(timeout):
+                event["stage_timeout_ms"] = round(timeout * 1000, 3)
+                self.state.llm_calls += 1
+
+            if self.emit:
+                self.emit("SQLAnalystAgent", f"{self.context.model_version} · 第 {request.attempt} 次生成 SQL")
+            self._check_bindings()
+            try:
+                response = AgentRuntime.run_thinking(
+                    self.agent, request, clock=self.clock, event=event, on_start=on_start,
+                )
+            finally:
+                if event.get("executed"):
+                    event["model_verified"] = getattr(self.agent.client, "model_verified", False) is True
+            self._check_bindings()
+            self.pipeline.after(self.context, response)
+            return response
+
+    def _verify_candidate(self, request, candidate_sql, result, review):
+        warnings = ()
+        hint = "请检查查询"
+        if not review.approved:
+            return review, warnings, hint
+        if self.policy.strategy == "F":
+            VerifierAgent.skipped(self.span, "F", "DISABLED")
+            return review, warnings, hint
+
+        state = self.state
+        state.stage = "VERIFY"
+        # 复用已判错候选的结论，避免缓存命中后把同一错误当作修复成功或重复扣减 Policy 配额。
+        fresh = state.decision is None
+        if fresh:
+            self._check_bindings()
+            payload = VerifyInput(request, candidate_sql, result, state.candidate_id, self.item_id)
+            verification = VerifierAgent.review(
+                self._run_verification, self.actions.verify, payload, state, self.policy, self.span,
+            )
+            state.decision = verification.data
+            warnings = verification.warning_codes
+        decision = state.decision
+        state.risk_tags = decision.risk.tags
+        repeated = self.loop_guard.has_failure(candidate_sql, decision.code)
+        if not fresh:
+            reason = "ALREADY_VERIFIED" if repeated else "REVISED_UNVERIFIED"
+            VerifierAgent.skipped(self.span, self.policy.strategy, reason)
+        if decision.verdict == "revise" and (fresh or repeated):
+            return AgentReviewInfo(False, decision.code), warnings, decision.hint
+        return review, warnings, hint
+
     def _generate(self, request, *, raw=False):
+        """每轮复核候选结果；月度核对可单独取得原始 QueryResult。"""
         agent, state = self.agent, self.state
         loop_guard = self.loop_guard
         while True:
@@ -397,27 +454,7 @@ class AgentTeam:
                 if request.feedback:
                     attempt.update(previous_candidate_id=f"{self.context.request_id}#a{request.attempt - 1}",
                                    revision_reason=request.feedback["code"])
-                self.pipeline.before(self.context, request)
-                with self.span(
-                    "llm.generate",
-                    agent="SQLAnalystAgent",
-                    input_tokens=None, executed=False,
-                    output_tokens=None,
-                ) as gen:
-                    if self.emit:
-                        self.emit("SQLAnalystAgent", f"{self.context.model_version} · 第 {request.attempt} 次生成 SQL")
-                    self._check_bindings()
-                    with stage_budget(self.context, self.context.llm_timeout, self.clock) as timeout:
-                        gen.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
-                        state.llm_calls += 1
-                        try:
-                            response = agent.thinking(request, timeout=timeout)
-                        finally:
-                            gen["model_verified"] = getattr(agent.client, "model_verified", False) is True
-                            gen["input_tokens"], gen["output_tokens"] = extract_usage(agent.client)
-                    self._check_bindings()
-                    self.pipeline.after(self.context, response)
-
+                response = self._think(request)
                 state.stage = "EXECUTE"
 
                 # 固定通过契约检查的 SQL，查询、复查与修订反馈均使用同一候选。
@@ -430,39 +467,12 @@ class AgentTeam:
 
                 if output.status == "success":
                     with self.span("review", agent="SQLAnalystAgent") as check:
-                        self._check_budget()
-                        review = agent.review(output.data)
-                        self._check_budget()
+                        review = AgentRuntime.run_review(agent, output.data, check_budget=self._check_budget)
                         if not review.approved:
                             check.update(status="failed", error_code=review.code)
-                    warnings = ()
-                    hint = "请检查查询"
                     if review.approved and raw:
                         return output.data
-                    if review.approved and self.policy.strategy == "F":
-                        VerifierAgent.skipped(self.span, "F", "DISABLED")
-                    elif review.approved:
-                        state.stage = "VERIFY"
-                        # 复用已判错候选的结论，避免缓存命中后把同一错误当作修复成功或重复扣减 Policy 配额。
-                        fresh = state.decision is None
-                        if fresh:
-                            self._check_bindings()
-                            payload = VerifyInput(request, candidate_sql, output.data,
-                                                  state.candidate_id, self.item_id)
-                            verification = VerifierAgent.review(
-                                self._run_verification, self.actions.verify, payload, state, self.policy, self.span,
-                            )
-                            state.decision = verification.data
-                            warnings = verification.warning_codes
-                        decision = state.decision
-                        state.risk_tags = decision.risk.tags
-                        repeated = loop_guard.has_failure(candidate_sql, decision.code)
-                        if not fresh:
-                            reason = "ALREADY_VERIFIED" if repeated else "REVISED_UNVERIFIED"
-                            VerifierAgent.skipped(self.span, self.policy.strategy, reason)
-                        if decision.verdict == "revise" and (fresh or repeated):
-                            review = AgentReviewInfo(False, decision.code)
-                            hint = decision.hint
+                    review, warnings, hint = self._verify_candidate(request, candidate_sql, output.data, review)
                     if review.approved:
                         business = state.business_state
                         content = self._render(RenderInput(

@@ -4,12 +4,13 @@ from dataclasses import replace
 from functools import partial
 import inspect
 import re
+from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
 from ..action.executor import ActionExecutor
 from ..action.sales_actions import SalesQueryAction, execute_sales_tool
-from ..core.agent import Agent
+from ..core.agent import Agent, exclusive_run
 from ..core.errors import ContractViolationError
 from ..llm.errors import ModelServiceError
 from ..core.budget import TimeBudget
@@ -51,7 +52,7 @@ def complete(client, messages, context, clock, event, *, tools, client_prompt):
             event["error_code"] = "MODEL_MISMATCH"
             raise
 
-    event["executed"] = False
+    event.update(executed=False, input_tokens=None, output_tokens=None, model_verified=False)
     validate()
     try:
         params = inspect.signature(client.complete).parameters.values()
@@ -62,16 +63,17 @@ def complete(client, messages, context, clock, event, *, tools, client_prompt):
         if any(p.kind == inspect.Parameter.VAR_KEYWORD or
                (p.name == "timeout" and p.kind != inspect.Parameter.POSITIONAL_ONLY) for p in params):
             kwargs["timeout"] = timeout
+        event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
         try:
-            event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
-            return client.complete(messages, **kwargs)
+            reply = client.complete(messages, **kwargs)
         except ModelServiceError as exc:
             event["error_code"] = exc.code
             raise
-        finally:
-            event["input_tokens"], event["output_tokens"] = extract_usage(client)
-            event["model_verified"] = getattr(client, "model_verified", False)
-            validate()
+        # 客户端异常退出时可能仍持有上次调用的用量。
+        event["input_tokens"], event["output_tokens"] = extract_usage(client)
+        event["model_verified"] = getattr(client, "model_verified", False)
+        validate()
+        return reply
 
 
 class PlannerAgent(Agent):
@@ -96,6 +98,7 @@ class PlannerAgent(Agent):
         if type(prior_main_queries) is not int or not 0 <= prior_main_queries <= MAX_PLAN_QUERIES:
             raise ValueError("已执行的主查询次数必须是 0 至 8 的整数")
         self.client, self.tool, self.emit, self.results = client, tool, emit, results
+        self._run_lock = Lock()
         self.replans = 0
         self.tracer = tracer or getattr(getattr(tool, "session", None), "tracer", None)
         session = getattr(tool, "session", None)
@@ -154,6 +157,10 @@ class PlannerAgent(Agent):
 
     def receive(self, plan):
         """接收主模型选择的指标顺序，保留成功步骤，失败时仅调整未完成任务。"""
+        with exclusive_run(self._run_lock):
+            return self._run_plan(plan)
+
+    def _run_plan(self, plan):
         self.pipeline.reset()
         self.replans = 0
         memory = getattr(getattr(self.tool, "session", None), "memory", None)

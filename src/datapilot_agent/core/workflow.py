@@ -1,11 +1,10 @@
 """通用单动作流程。复杂编排单独实现 run，避免嵌套重试。"""
 from contextlib import contextmanager
-from inspect import signature
 from typing import Protocol
 
 from .agent_runtime import AgentRuntime
 from .errors import AgentBindingError, AgentReviewError, ContractViolationError
-from .middleware import BudgetGuardMiddleware, ModelContractGuard, extract_usage, stage_budget
+from .middleware import BudgetGuardMiddleware, ModelContractGuard
 from ..action.executor import ActionExecutor
 
 
@@ -25,10 +24,7 @@ class SingleActionWorkflow:
         if agent.requires_model:
             if not isinstance(agent.response_type, type):
                 raise AgentBindingError("请声明模型响应类型")
-            try:
-                signature(agent.client.generate).bind(object(), timeout=1)
-            except (TypeError, ValueError) as exc:
-                raise AgentBindingError("模型客户端必须接受 timeout") from exc
+            AgentRuntime.validate_generate(agent.client.generate)
             self._check_identity()
         try:
             self.executor.register(agent.action, agent.input_type, agent.output_type)
@@ -55,16 +51,16 @@ class SingleActionWorkflow:
         )
 
     def _think(self, request, root):
+        def on_start(timeout):
+            root["llm_calls"] = 1
+
         with self._span("agent.thinking") as event:
             event["executed"] = False
             self._check_identity()
             self.pipeline.before(self.context, request)
-            with stage_budget(self.context, self.context.llm_timeout, self.clock) as timeout:
-                event.update(executed=True, stage_timeout=timeout)
-                root["llm_calls"] = 1
-                response = self.agent.thinking(request, timeout=timeout)
-            # 异常或超时时客户端可能仍保存上一轮用量。
-            event["input_tokens"], event["output_tokens"] = extract_usage(self.agent.client)
+            response = AgentRuntime.run_thinking(
+                self.agent, request, clock=self.clock, event=event, on_start=on_start,
+            )
             self._check_identity()
             if type(response) is not self.agent.response_type:
                 raise ContractViolationError("INVALID_RESPONSE")
@@ -94,16 +90,11 @@ class SingleActionWorkflow:
                         root.update(status=output.status.value, error_code=output.error_code)
                         return output
                     with self._span("agent.review"):
-                        self._check()
-                        review = self.agent.review(output.data)
-                        self._check()
+                        review = AgentRuntime.run_review(self.agent, output.data, check_budget=self._check)
                         if not review.approved:
                             raise AgentReviewError("动作结果未通过业务检查")
                     with self._span("agent.finalize"):
-                        self._check()
-                        reply = self.agent.finalize(output)
-                        self._check()
-                        return reply
+                        return AgentRuntime.run_finalize(self.agent, output, check_budget=self._check)
                 finally:
                     root["tool_calls"] = self.guard.tool_calls
         finally:

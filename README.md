@@ -88,9 +88,10 @@
 <summary><b>点击展开：进阶架构细节（Agent 生命周期装配、ActionExecutor、中间件守卫与资源授权）</b></summary>
 
 #### 1. Agent 生命周期与自定义角色装配
-[`ConversableAgent`](src/datapilot_agent/core/base_agent.py) 每个实例绑定一个请求：调用 `bind()` 绑定上下文、记忆、可选客户端、动作和中间件，调用 `build()` 校验依赖并创建流程（重复构建复用同一流程），调用 `receive(request)` 进入 `generate_reply()`，状态依次流转 `NEW → BOUND → BUILT → RUNNING → BUILT`（异常退出亦恢复至 `BUILT`）。同一实例禁止重绑或重入，新请求需新建实例。
+[`ConversableAgent`](src/datapilot_agent/core/base_agent.py) 每个实例绑定一个请求。`bind()` 绑定上下文、记忆、可选客户端、动作和中间件，`build()` 校验依赖并创建流程，`receive(request)` 进入 `generate_reply()`。状态依次流转 `NEW → BOUND → BUILT → RUNNING → BUILT`，异常退出也恢复至 `BUILT`。新请求使用新实例。固定回放可顺序重跑同一请求内容，自定义请求默认仅执行一次，可通过覆盖 `request_key` 声明回放时用于比较的内容。同一实例运行期间的重复入口会被拒绝。
 
-- [`默认单动作流程`](src/datapilot_agent/core/workflow.py) 仅在 `requires_model = True` 时执行 `thinking`，随后执行 `act`；成功时由 `review` 检查并通过后才调用 `finalize`。澄清、不支持、拒绝与失败直接返回，不自动重试也不自动写入对话历史。
+- [`默认单动作流程`](src/datapilot_agent/core/workflow.py) 在 `requires_model = True` 时先执行 `thinking`，再执行 `act`。动作成功时要求 `review` 返回有效的 `AgentReviewInfo`，复核通过后才调用 `finalize`。澄清、不支持、拒绝与失败直接返回，流程本身不重试或写入对话历史。
+- `SQLAnalystAgent` 保留 [`AgentTeam`](src/datapilot_agent/core/team.py) 的有限修复和业务核对，并在成功路径校验复核结果、调用 `finalize`。`MainAgent` 负责入口预检、模型委派和根请求证据确认，`PlannerAgent` 逐项执行并核对月度计划。两类编排入口在运行时拒绝同实例重入，退出时释放入口。
 - 每次 `act` 收到一个 [`AgentRuntime`](src/datapilot_agent/core/agent_runtime.py)，可通过 `runtime.execute_action(self.action, payload)` 执行一次动作并原样返回结果，退出 `act` 后执行入口即失效。框架面向可信同步角色代码，不隔离任意 Python 代码。
 - 接入[通用文本模型](tests/test_non_sql_agent.py)时需声明 `requires_model = True` 与 `response_type`，客户端 `provider`、`model`、`prompt_version` 须与上下文一致，`generate(request, *, timeout)` 接收剩余阶段预算（秒），请求/响应匹配 `request_id`、`model_version`、`source` 且 `finish_reason == "stop"`。
 
@@ -514,7 +515,7 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 - **标识与提示版本**：`conv_id` 标识会话、`root_request_id` 标识用户提问、`parent_request_id` 指向直接委派方，`request_id` 区分主模型、规划与各 SQL 子任务，`candidate_id` 区分同一 SQL 任务的修订候选。主模型、规划与本机 SQL 默认分别使用 `main-v1`、`planner-v1`、`sql-local-v1`；HTTP 返回模型标识与请求不符会终止，未返回标识记录 `model_verified=false`。
 - **关键指标口径**：
   - **耗时**：`end_to_end_ms` 包含排队时间，`self_ms` 扣除直接子阶段时间；离线 Mock 耗时不代表真实服务表现。
-  - **模型与 Token**：主生成、重规划、SQL 生成分别计数；仅输入与输出用量均上报时计入 `usage_reported_calls`，缺报时 `total_tokens` 为 `null`（已知部分见 `known_input_tokens` / `known_output_tokens`）。
+  - **模型与 Token**：主生成、重规划、SQL 生成分别计数，调用后失败也计入次数。失败调用的用量保留为空。仅输入与输出用量均上报时计入 `usage_reported_calls`，缺报时 `total_tokens` 为 `null`（已知部分见 `known_input_tokens` / `known_output_tokens`）。
   - **查库与修订**：业务 SQL 按进入资源执行器次数统计（含进入后失败）；探针 SQL 与缓存命中（`sql.cache`）单独计数；`retry_count` 统计第 2 次及后续实际 SQL 生成。
   - **复查与错误**：策略选中计触发、探针通过或检出反例计完成、`revised_unverified` 标识修订后未复查；`errors` 按根请求归为 `recovered`、`warning` 与 `terminal`，同一错误码沿父子传播只计一条链。
 - **留存与导出**：`Tracer(max_pending=1000)` 按已完成 Span 数限制内存，空间不足按完成顺序淘汰最早整条链路并累计 `dropped_traces` / `dropped_records`。`export()` 支持 JSONL 路径或自定义导出器，`release(target)` 导出并释放已确认链路。日志读取器按 `(trace_id, span_id)` 去重并自动跳过坏行、缺根、多根、断链与环。
@@ -529,13 +530,13 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 
 ```bash
 # 1. 核心框架、生命周期、中间件、资源统计与固定回放专项测试
-python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
+python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_agent_request_scope tests.test_agent_workflow_boundary tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
 
 # 2. 三层记忆、追问解析与会话隔离回归测试
 python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integration tests.test_memory_isolation tests.test_memory_trace tests.test_conversation_memory tests.test_execution_memory tests.test_memory_business_boundary tests.test_memory_evidence tests.test_memory_cache_boundary -v
 
 # 3. 命令行、主模型调度、网页服务、追踪与单月复查回归测试
-python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat tests.test_verification -v
+python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_agent_orchestration tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat tests.test_verification -v
 
 # 4. 资源注册、角色权限和工具冻结回归测试
 python -X utf8 -m unittest tests.test_resource_registry tests.test_resource_policy tests.test_resource_session tests.test_resource_runtime tests.test_tool_resource -v

@@ -31,13 +31,14 @@ class _ToolAgent(ConversableAgent[RequestT, ActionOutput[ToolResult]]):
                 or not callable(getattr(self.action.resource, "invoke", None))):
             raise AgentBindingError("工具角色需要可调用的工具资源")
 
-    def create_workflow(self):
+    def prepare_bindings(self, bindings):
+        if not isinstance(bindings.action, ToolAction):
+            return bindings
         # 本地绑定副本，多个角色复用同一资源时不互相覆盖追踪和统计。
-        action = copy(self.action)
-        action.clock = self.bindings.clock
-        action.span = lambda stage, **meta: self.pipeline.around(self.context, stage, **meta)
-        self.bindings = replace(self.bindings, action=action)
-        return super().create_workflow()
+        action = copy(bindings.action)
+        action.clock = bindings.clock
+        action.span = lambda stage, **meta: bindings.pipeline.around(bindings.context, stage, **meta)
+        return replace(bindings, action=action)
 
     def prepare_run(self):
         self.state = RunState()

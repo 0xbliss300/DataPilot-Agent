@@ -1,18 +1,19 @@
 """通用对话与多步工具调度。每个网页会话独享一个 MainAgent。"""
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 import json
 import re
+from threading import Lock
 from time import monotonic, perf_counter
 
 from ..action.clarify_action import clarify_spec
-from ..action.executor import ActionExecutor, ActionSpec
+from ..action.executor import ActionExecutor
 from ..action.payloads import RenderInput
 from ..action.render_action import RenderAction
 from ..action.results import RenderResult
 from ..action.sales_actions import MonthlyPlanAction, SalesQueryAction, execute_sales_tool
-from ..core.agent import Agent
+from ..core.agent import Agent, exclusive_run
 from ..core.errors import AgentError, ContractViolationError
 from ..core.middleware import (
     BudgetGuardMiddleware,
@@ -200,6 +201,20 @@ class SalesTool(Agent):
         return json.dumps(data, ensure_ascii=False)
 
 
+@dataclass
+class _MainTurn:
+    """主模型循环的结果与计数，由同一根请求持有。"""
+
+    results: list[dict] = field(default_factory=list)
+    evidence: list[SalesEvidence] = field(default_factory=list)
+    main_calls: int = 0
+    replans: int = 0
+    completed: bool = False
+    planned: bool = False
+    needs_data: bool = False
+    stop_reason: str = ""
+
+
 class MainAgent(Agent):
     """主模型自主选择单项查数或两月汇总，所有子任务共享外层总截止时间与追踪树。"""
 
@@ -214,6 +229,7 @@ class MainAgent(Agent):
         prompt_version=None,
     ):
         self.client, self.session = client, session
+        self._run_lock = Lock()
         self.request_timeout = request_timeout
         self.llm_timeout = session.llm_timeout if llm_timeout is None else llm_timeout
         self.clock = clock or getattr(session, "clock", None) or monotonic
@@ -250,12 +266,15 @@ class MainAgent(Agent):
 
     def receive(self, request):
         """接收问题和事件回调，至多四次查数委派，最后一轮禁止继续调用工具。"""
+        with exclusive_run(self._run_lock):
+            return self._receive_turn(request)
+
+    def _receive_turn(self, request):
         question, emit, budget = (*request, None) if len(request) == 2 else request
         context = self.session.root_context(
             model=self.model, agent_name="main", request_timeout=self.request_timeout,
             clock=self.clock, budget=budget,
         )
-        sql_model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
         memory = self.session.memory
         turn = memory.conversation.next_turn(context.conv_id)
         pipeline = MiddlewarePipeline.with_defaults(
@@ -263,9 +282,6 @@ class MainAgent(Agent):
             contract_guard=None, max_tool_calls=4,
         )
         budget_guard = pipeline.get(BudgetGuardMiddleware)
-        preflight_timeout = None
-        preflight_failed = False
-        denied = False
         try:
             budget_guard.check_budget(context)
             resolution_started = self.session.tracer.clock()
@@ -273,58 +289,64 @@ class MainAgent(Agent):
             resolution_ended = self.session.tracer.clock()
             budget_guard.check_budget(context)
             resolved = outcome.data
-            denied = outcome.status == "denied"
-            preflight_failed = outcome.status == "failed"
         except TimeoutError as exc:
-            preflight_timeout = exc
-        else:
-            if outcome.status in ("need_clarification", "unsupported") or (
-                    outcome.status == "success" and resolved and (
-                        resolved.intent == "cancel" or (resolved.state and resolved.state.is_followup)
-                    )):
-                return self._direct(context, question, emit, outcome)
-        # 入口预检终止时只保留根记录，等待耗时仍计入根。
-        preflight_stopped = denied or preflight_failed or preflight_timeout is not None
+            return self._stop_preflight(context, question, emit, pipeline, None, exc)
+        if outcome.status in ("denied", "failed"):
+            return self._stop_preflight(context, question, emit, pipeline, outcome, None)
+        if outcome.status in ("need_clarification", "unsupported") or (
+                outcome.status == "success" and resolved and (
+                    resolved.intent == "cancel" or (resolved.state and resolved.state.is_followup)
+                )):
+            return self._direct(context, question, emit, outcome)
+        return self._run_main(
+            context, question, emit, turn, pipeline, outcome, resolution_started, resolution_ended,
+        )
+
+    def _stop_preflight(self, context, question, emit, pipeline, outcome, preflight_timeout):
+        """入口终止仍保留根请求事件，且不分配执行缓存。"""
+        denied = outcome is not None and outcome.status == "denied"
+        failed = outcome is not None and outcome.status == "failed"
+        budget_guard = pipeline.get(BudgetGuardMiddleware)
+        with pipeline.around(context, "request", agent="MainAgent", queue_detail=not (denied or failed)) as root:
+            try:
+                if denied:
+                    budget_guard.check_budget(context)
+                    emit("ClarifierAgent", "权限拒绝")
+                    budget_guard.check_budget(context)
+            except TimeoutError as exc:
+                preflight_timeout = exc
+            if preflight_timeout is not None:
+                status, code, reply = "failed", "TIMEOUT", str(preflight_timeout)
+            elif denied:
+                status, code, reply = "denied", "DENIED", "仅允许查询已授权的订单和退款字段。"
+            else:
+                status, code = "failed", outcome.error_code
+                reply = outcome.message or "无法解析查询条件，请重试。"
+            root.update(
+                status=status,
+                error_code=code,
+                stop_reason=code,
+                main_calls=0,
+                replans=0,
+                tool_calls=0,
+                llm_calls=0,
+                sql_calls=0,
+                probe_calls=0,
+                cache_hits=0,
+            )
+            self.session.memory.conversation.append(context.conv_id, question, "", code, request_id=context.request_id)
+            return dict(reply=reply, tools=[], main_calls=0,
+                        calls=0, executions=0)
+
+    def _run_main(self, context, question, emit, turn, pipeline, outcome, resolution_started, resolution_ended):
+        """主链路拥有根追踪、执行缓存和对话提交。"""
+        memory = self.session.memory
+        resolved = outcome.data
+        work = _MainTurn()
         release_span = partial(self.session.tracer.span, context.request_id, "memory.release",
                                **context.trace_fields(), turn=turn)
-        execution_scope = (
-            nullcontext() if preflight_stopped
-            else memory.execution_scope(context, release_span=release_span)
-        )
-        with pipeline.around(
-            context, "request", agent="MainAgent", queue_detail=not (denied or preflight_failed),
-        ) as root, execution_scope:
-            if preflight_stopped:
-                try:
-                    if denied:
-                        budget_guard.check_budget(context)
-                        emit("ClarifierAgent", "权限拒绝")
-                        budget_guard.check_budget(context)
-                except TimeoutError as exc:
-                    preflight_timeout = exc
-                if preflight_timeout is not None:
-                    status, code, reply = "failed", "TIMEOUT", str(preflight_timeout)
-                elif denied:
-                    status, code, reply = "denied", "DENIED", "仅允许查询已授权的订单和退款字段。"
-                else:
-                    status, code = "failed", outcome.error_code
-                    reply = outcome.message or "无法解析查询条件，请重试。"
-                root.update(
-                    status=status,
-                    error_code=code,
-                    stop_reason=code,
-                    main_calls=0,
-                    replans=0,
-                    tool_calls=0,
-                    llm_calls=0,
-                    sql_calls=0,
-                    probe_calls=0,
-                    cache_hits=0,
-                )
-                memory.conversation.append(context.conv_id, question, "", code, request_id=context.request_id)
-                return dict(reply=reply, tools=[], main_calls=0,
-                            calls=0, executions=0)
-
+        with pipeline.around(context, "request", agent="MainAgent") as root, memory.execution_scope(
+                context, release_span=release_span):
             # 预检决定由哪条链路持有根记录，成功进入主链路后补记实际解析时段。
             with pipeline.around(
                 context, "memory.resolve", turn=turn, agent="MainAgent",
@@ -334,199 +356,211 @@ class MainAgent(Agent):
                                      agent="MainAgent", started_at=resolution_ended, ended_at=resolution_ended)
                 ClarifierAgent.record_resolution(outcome, event, merge_span)
 
-            # 默认主模型包含完整销售规则。字段收紧时只提供当前授权描述。
-            schema = self.session.schema
-            system = SYSTEM if schema.columns == SchemaResource.columns else (
-                "只能通过 query_sales 查询以下授权范围，信息不足请澄清。\n" + schema.to_prompt())
-            messages = [dict(role="system", content=system), *self.history,
-                        dict(role="user", content=question)]
-            evidence = []
-            tool = SalesTool(self.session, emit, parent=context, model=sql_model, clock=self.clock, evidence=evidence)
-            root_state = resolved.state if resolved else None
-            results = []
-            count = 0
-            replans = 0
-            completed = False
-            planned = False
-            stop_reason = ""
-
-            def query_sales(_context, subquestion):
-                return self.send(tool, subquestion)
-
+            sql_model = replace(self.session.model, timeout_seconds=min(context.llm_timeout, self.session.llm_timeout))
+            tool = SalesTool(self.session, emit, parent=context, model=sql_model, clock=self.clock,
+                             evidence=work.evidence)
             tool_executor = ActionExecutor(pipeline)
-            query_action = SalesQueryAction(query_sales, results, budget_guard.check_budget)
-            compare_action = SalesQueryAction(query_sales, results, budget_guard.check_budget, compare_months=True)
-            render_action = RenderAction()
-            tool_executor.register(query_action, str, dict)
-            tool_executor.register(compare_action, str, dict)
-            tool_executor.register_spec(ActionSpec(render_action, RenderInput, RenderResult))
-
             try:
-                required = scope_from(question, context, root_state)
-                needs_data = explicit_data_request(question, required)
-                while True:
-                    emit("MainAgent", "理解问题，选择是否调用工具" if not results else "根据工具结果继续分析")
-                    budget_guard.ensure_tool_capacity()
-                    budget_guard.check_budget(context)
-                    generation = context.child("main")
-                    with self.session.tracer.span(
-                        generation.request_id, "main.generate", **generation.trace_fields(),
-                        agent="MainAgent", input_tokens=None, output_tokens=None,
-                    ) as gen:
-                        try:
-                            message, calls = complete(self.client, messages, generation, self.clock, gen,
-                                                      tools=True, client_prompt=context.prompt_version)
-                        finally:
-                            count += int(gen["executed"])
-                    if len(calls) == 1 and isinstance(calls[0][1], dict):
-                        planned = True
-                        plan = context.child("planner", model=replace(context.model, prompt_version="planner-v1"))
-                        plan_tool = SalesTool(self.session, emit, parent=plan, model=sql_model,
-                                              cache=tool.cache, clock=self.clock)
-                        planner = PlannerAgent(
-                            self.client,
-                            plan_tool,
-                            emit,
-                            results,
-                            context=plan,
-                            client_prompt=context.prompt_version,
-                            clock=self.clock,
-                            prior_main_queries=budget_guard.tool_calls,
-                        )
-                        plan_action = MonthlyPlanAction(planner)
-                        tool_executor.register(plan_action, dict, str)
-                        try:
-                            output = execute_sales_tool(
-                                tool_executor, context, plan_action, calls[0][1], stage="planner.run",
-                            )
-                            if output.status == "denied":
-                                raise QueryDenied(output.message)
-                            if output.status != "success":
-                                raise RuntimeError(output.message or "月度计划未完成")
-                            reply = output.data
-                            # 规划器已核对每项指标的完整月序列，包含重规划后的结果。
-                            params = calls[0][1]
-                            endpoints = tuple(tuple(map(int, m.split("-"))) for m in
-                                              dict.fromkeys((params["start"], params["end"])))
-                            metrics = frozenset(FIELDS[key][0] for key in params["steps"])
-                            evidence.append(SalesEvidence(Scope(metrics, endpoints, ("月份",))))
-                            completed = True
-                        finally:
-                            tool.warning |= plan_tool.warning
-                            tool.revised_unverified |= plan_tool.revised_unverified
-                            replans += planner.replans
-                            count += planner.replans
-                        break
-                    if len(calls) == 1 and calls[0][1].endswith("订单退款净销售额汇总"):
-                        report = calls[0][1]
-                        emit("AgentTeam", "合并两个月的订单、实付、退款和净销售额，按实际结果计算")
-
-                        output = execute_sales_tool(
-                            tool_executor, context, compare_action, report, stage="tool.compare_months",
-                        )
-                        reply = output.data["reply"] if output.data is not None else output.message
-                        if "能力" in question or "介绍" in question:
-                            reply = "我可以查询订单和退款、比较销售指标，并展示实际执行的 SQL。\n" + reply
-                        completed = output.status == "success"
-                        stop_reason = output.data["reason"] if output.data is not None else output.error_code
-                        emit("AgentTeam", "汇总完成" if completed else "汇总失败")
-                        break
-                    if not calls:
-                        reply = message["content"]
-                        if re.search(r"query_sales|<\s*/?(?:function|tool|argument)|[\"'](?:tool_calls|row_count|rows)[\"']\s*:", reply, re.I):
-                            raise RuntimeError("检测到未经执行的工具输出，已拦截。请以实际查询表格为准。")
-                        if needs_data and not evidence:
-                            if clarification_reply(reply):
-                                stop_reason = "CLARIFY"
-                                emit("MainAgent", "需要补充查询条件")
-                                break
-                            raise ContractViolationError("INVALID_RESPONSE", "本轮未取得查询结果，无法回答这个查数问题。")
-                        completed = True
-                        emit("MainAgent", "回答完成")
-                        break
-                    # 同批工具须全部有预算，避免只执行模型本次选择的一部分查询。
-                    budget_guard.ensure_tool_capacity(len(calls))
-                    messages.append(message)
-                    for cid, subquestion in calls:
-                        output = execute_sales_tool(
-                            tool_executor, context, query_action, subquestion, stage="tool.query_sales",
-                        )
-                        if output.error_code == "TIMEOUT":
-                            raise TimeoutError(output.message or "请求总时间预算已耗尽")
-                        if output.status != "success":
-                            raise RuntimeError(output.message or "查询未完成")
-                        messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(output.data)))
-                budget_guard.check_budget(context)
-                if completed and results:
-                    if (root_state is not None or needs_data or required.months or required.dimensions) and not (
-                            matching_scopes(required, [item.scope for item in evidence])):
-                        raise ContractViolationError("METRIC_MISMATCH", "实际查询与请求的业务条件不匹配，请重新查询。")
-                    # 多步结果仅在已匹配根快照时确认，单步可补全未结构化的根问题。
-                    state = root_state
-                    if state is None and len(results) == len(evidence) == 1 and not planned:
-                        state = evidence[0].business
-                    if needs_data and state and state.target and not (state.baseline or state.dimensions):
-                        matched = [item for item in evidence if required.matches(item.scope) and
-                                   state.metric in item.scope.metrics]
-                        if len(matched) == 1 and matched[0].scalar is not None:
-                            # 使用已取得的值和根请求单位，避免模型摘要改写唯一确定的结果。
-                            rendered = tool_executor.execute(
-                                context, render_action, RenderInput(
-                                    matched[0].scalar, metric=state.metric, display_unit=state.display_unit,
-                                ), stage="main.render",
-                            )
-                            if rendered.status != "success":
-                                raise ContractViolationError(rendered.error_code, rendered.message)
-                            reply = rendered.data.content
-                    with self.session.tracer.span(context.request_id, "memory.commit",
-                                                  **context.trace_fields(), turn=turn):
-                        budget_guard.check_budget(context)
-                        memory.commit_business(context, state)
-                elif completed and resolved and resolved.cancel_pending:
-                    memory.cancel_pending(context)
+                required = scope_from(question, context, resolved.state if resolved else None)
+                work.needs_data = explicit_data_request(question, required)
+                reply = self._run_tools(context, question, emit, work, tool, tool_executor)
+                reply = self._check_and_commit(context, turn, reply, resolved, required, work, tool_executor)
             except (AgentError, RuntimeError, TimeoutError, ValueError) as exc:
-                completed = False
+                work.completed = False
                 reply = str(exc)
                 decision = pipeline.classify_error(context, "request", exc)
-                stop_reason = decision.code
-                if stop_reason == "RUNTIME_ERROR" and results and results[-1]["reason"] not in ("", "SUCCESS"):
-                    stop_reason = results[-1]["reason"]
-                root["status"] = "denied" if stop_reason == "DENIED" else "failed"
-                root["error_code"] = stop_reason
+                work.stop_reason = decision.code
+                if work.stop_reason == "RUNTIME_ERROR" and work.results and work.results[-1]["reason"] not in ("", "SUCCESS"):
+                    work.stop_reason = work.results[-1]["reason"]
+                root["status"] = "denied" if work.stop_reason == "DENIED" else "failed"
+                root["error_code"] = work.stop_reason
                 emit("MainAgent", "本轮停止")
             finally:
                 pipeline.reset()
-                if not stop_reason:
-                    if completed:
-                        stop_reason = "SUCCESS"
-                    elif results and results[-1]["reason"]:
-                        stop_reason = results[-1]["reason"]
-                if not completed and root.get("status") == "success":
-                    if stop_reason == "DENIED":
+                if not work.stop_reason:
+                    if work.completed:
+                        work.stop_reason = "SUCCESS"
+                    elif work.results and work.results[-1]["reason"]:
+                        work.stop_reason = work.results[-1]["reason"]
+                if not work.completed and root.get("status") == "success":
+                    if work.stop_reason == "DENIED":
                         root["status"] = "denied"
-                    elif stop_reason in ("CLARIFY", "MISSING_TOPIC"):
+                    elif work.stop_reason in ("CLARIFY", "MISSING_TOPIC"):
                         root["status"] = "need_clarification"
-                    elif stop_reason == "UNSUPPORTED":
+                    elif work.stop_reason == "UNSUPPORTED":
                         root["status"] = "unsupported"
                     else:
                         root["status"] = "failed"
-                    if stop_reason:
-                        root["error_code"] = stop_reason
+                    if work.stop_reason:
+                        root["error_code"] = work.stop_reason
                 root.update(
                     warning=tool.warning,
                     revised_unverified=tool.revised_unverified,
-                    main_calls=count,
-                    replans=replans,
-                    tool_calls=len(results),
-                    llm_calls=sum(r["calls"] for r in results),
-                    sql_calls=sum(r["executions"] for r in results),
-                    probe_calls=sum(r.get("probe_calls", 0) for r in results),
-                    cache_hits=sum(r.get("cache_hits", 0) for r in results),
-                    stop_reason=stop_reason,
+                    main_calls=work.main_calls,
+                    replans=work.replans,
+                    tool_calls=len(work.results),
+                    llm_calls=sum(r["calls"] for r in work.results),
+                    sql_calls=sum(r["executions"] for r in work.results),
+                    probe_calls=sum(r.get("probe_calls", 0) for r in work.results),
+                    cache_hits=sum(r.get("cache_hits", 0) for r in work.results),
+                    stop_reason=work.stop_reason,
                 )
         # 主模型可能省略复查警告，保留已经查得的结果并明确证据边界。
-        if completed and any("探针运行失败" in r["reply"] for r in results) and "探针运行失败" not in reply:
+        if work.completed and any("探针运行失败" in r["reply"] for r in work.results) and "探针运行失败" not in reply:
             reply += "\n\n探针运行失败，未完成复查。"
-        memory.conversation.append(context.conv_id, question, reply, stop_reason, request_id=context.request_id)
-        return dict(reply=reply, tools=results, main_calls=count,
-                    calls=sum(r["calls"] for r in results), executions=sum(r["executions"] for r in results))
+        memory.conversation.append(context.conv_id, question, reply, work.stop_reason, request_id=context.request_id)
+        return dict(reply=reply, tools=work.results, main_calls=work.main_calls,
+                    calls=sum(r["calls"] for r in work.results), executions=sum(r["executions"] for r in work.results))
+
+    def _run_tools(self, context, question, emit, work, tool, tool_executor):
+        """多轮生成、计划与查数的调度，返回待核对的答复。"""
+        budget_guard = tool_executor.pipeline.get(BudgetGuardMiddleware)
+        # 默认主模型包含完整销售规则。字段收紧时只提供当前授权描述。
+        schema = self.session.schema
+        system = SYSTEM if schema.columns == SchemaResource.columns else (
+            "只能通过 query_sales 查询以下授权范围，信息不足请澄清。\n" + schema.to_prompt())
+        messages = [dict(role="system", content=system), *self.history,
+                    dict(role="user", content=question)]
+
+        def query_sales(_context, subquestion):
+            return self.send(tool, subquestion)
+
+        query_action = SalesQueryAction(query_sales, work.results, budget_guard.check_budget)
+        compare_action = SalesQueryAction(query_sales, work.results, budget_guard.check_budget, compare_months=True)
+        tool_executor.register(query_action, str, dict)
+        tool_executor.register(compare_action, str, dict)
+        while True:
+            emit("MainAgent", "理解问题，选择是否调用工具" if not work.results else "根据工具结果继续分析")
+            budget_guard.ensure_tool_capacity()
+            budget_guard.check_budget(context)
+            generation = context.child("main")
+            with self.session.tracer.span(
+                generation.request_id, "main.generate", **generation.trace_fields(),
+                agent="MainAgent", input_tokens=None, output_tokens=None,
+            ) as gen:
+                try:
+                    message, calls = complete(self.client, messages, generation, self.clock, gen,
+                                              tools=True, client_prompt=context.prompt_version)
+                finally:
+                    work.main_calls += int(gen["executed"])
+            if len(calls) == 1 and isinstance(calls[0][1], dict):
+                return self._execute_plan(
+                    context, emit, work, tool, tool_executor, budget_guard.tool_calls, calls[0][1],
+                )
+            if len(calls) == 1 and calls[0][1].endswith("订单退款净销售额汇总"):
+                report = calls[0][1]
+                emit("AgentTeam", "合并两个月的订单、实付、退款和净销售额，按实际结果计算")
+
+                output = execute_sales_tool(
+                    tool_executor, context, compare_action, report, stage="tool.compare_months",
+                )
+                reply = output.data["reply"] if output.data is not None else output.message
+                if "能力" in question or "介绍" in question:
+                    reply = "我可以查询订单和退款、比较销售指标，并展示实际执行的 SQL。\n" + reply
+                work.completed = output.status == "success"
+                work.stop_reason = output.data["reason"] if output.data is not None else output.error_code
+                emit("AgentTeam", "汇总完成" if work.completed else "汇总失败")
+                break
+            if not calls:
+                reply = message["content"]
+                if re.search(r"query_sales|<\s*/?(?:function|tool|argument)|[\"'](?:tool_calls|row_count|rows)[\"']\s*:", reply, re.I):
+                    raise RuntimeError("检测到未经执行的工具输出，已拦截。请以实际查询表格为准。")
+                if work.needs_data and not work.evidence:
+                    if clarification_reply(reply):
+                        work.stop_reason = "CLARIFY"
+                        emit("MainAgent", "需要补充查询条件")
+                        break
+                    raise ContractViolationError("INVALID_RESPONSE", "本轮未取得查询结果，无法回答这个查数问题。")
+                work.completed = True
+                emit("MainAgent", "回答完成")
+                break
+            # 同批工具须全部有预算，避免只执行模型本次选择的一部分查询。
+            budget_guard.ensure_tool_capacity(len(calls))
+            messages.append(message)
+            for cid, subquestion in calls:
+                output = execute_sales_tool(
+                    tool_executor, context, query_action, subquestion, stage="tool.query_sales",
+                )
+                if output.error_code == "TIMEOUT":
+                    raise TimeoutError(output.message or "请求总时间预算已耗尽")
+                if output.status != "success":
+                    raise RuntimeError(output.message or "查询未完成")
+                messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(output.data)))
+        return reply
+
+    def _execute_plan(self, context, emit, work, tool, executor, prior_main_queries, params):
+        """规划器核对月序列，根请求接收已完成的范围与调用统计。"""
+        work.planned = True
+        plan = context.child("planner", model=replace(context.model, prompt_version="planner-v1"))
+        plan_tool = SalesTool(self.session, emit, parent=plan, model=tool.model,
+                              cache=tool.cache, clock=self.clock)
+        planner = PlannerAgent(
+            self.client,
+            plan_tool,
+            emit,
+            work.results,
+            context=plan,
+            client_prompt=context.prompt_version,
+            clock=self.clock,
+            prior_main_queries=prior_main_queries,
+        )
+        plan_action = MonthlyPlanAction(planner)
+        executor.register(plan_action, dict, str)
+        try:
+            output = execute_sales_tool(
+                executor, context, plan_action, params, stage="planner.run",
+            )
+            if output.status == "denied":
+                raise QueryDenied(output.message)
+            if output.status != "success":
+                raise RuntimeError(output.message or "月度计划未完成")
+            reply = output.data
+            # 规划器已核对每项指标的完整月序列，包含重规划后的结果。
+            endpoints = tuple(tuple(map(int, m.split("-"))) for m in
+                              dict.fromkeys((params["start"], params["end"])))
+            metrics = frozenset(FIELDS[key][0] for key in params["steps"])
+            work.evidence.append(SalesEvidence(Scope(metrics, endpoints, ("月份",))))
+            work.completed = True
+        finally:
+            tool.warning |= plan_tool.warning
+            tool.revised_unverified |= plan_tool.revised_unverified
+            work.replans += planner.replans
+            work.main_calls += planner.replans
+        return reply
+
+    def _check_and_commit(self, context, turn, reply, resolved, required, work, tool_executor):
+        """核对工具范围和确定性标量后才确认根请求的业务条件。"""
+        memory = self.session.memory
+        budget_guard = tool_executor.pipeline.get(BudgetGuardMiddleware)
+        budget_guard.check_budget(context)
+        if work.completed and work.results:
+            root_state = resolved.state if resolved else None
+            if (root_state is not None or work.needs_data or required.months or required.dimensions) and not (
+                    matching_scopes(required, [item.scope for item in work.evidence])):
+                raise ContractViolationError("METRIC_MISMATCH", "实际查询与请求的业务条件不匹配，请重新查询。")
+            # 多步结果仅在已匹配根快照时确认，单步可补全未结构化的根问题。
+            state = root_state
+            if state is None and len(work.results) == len(work.evidence) == 1 and not work.planned:
+                state = work.evidence[0].business
+            if work.needs_data and state and state.target and not (state.baseline or state.dimensions):
+                matched = [item for item in work.evidence if required.matches(item.scope) and
+                           state.metric in item.scope.metrics]
+                if len(matched) == 1 and matched[0].scalar is not None:
+                    # 使用已取得的值和根请求单位，避免模型摘要改写唯一确定的结果。
+                    render_action = RenderAction()
+                    tool_executor.register(render_action, RenderInput, RenderResult)
+                    rendered = tool_executor.execute(
+                        context, render_action, RenderInput(
+                            matched[0].scalar, metric=state.metric, display_unit=state.display_unit,
+                        ), stage="main.render",
+                    )
+                    if rendered.status != "success":
+                        raise ContractViolationError(rendered.error_code, rendered.message)
+                    reply = rendered.data.content
+            with self.session.tracer.span(context.request_id, "memory.commit",
+                                          **context.trace_fields(), turn=turn):
+                budget_guard.check_budget(context)
+                memory.commit_business(context, state)
+        elif work.completed and resolved and resolved.cancel_pending:
+            memory.cancel_pending(context)
+        return reply
