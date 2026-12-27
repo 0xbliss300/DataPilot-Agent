@@ -1,45 +1,100 @@
-<h1 align="center">DataPilot-Agent</h1>
+<div align="center">
 
-<p align="center"><strong>面向电商数据分析的 Text-to-SQL 多智能体框架</strong></p>
+# DataPilot-Agent
 
-<p align="center">
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" /></a>
-  <a href="src/datapilot_agent/resource/sqlite_db.py"><img src="https://img.shields.io/badge/SQLite-read--only-003B57?logo=sqlite&logoColor=white" alt="SQLite 只读执行" /></a>
-  <a href="scripts/demo.py"><img src="https://img.shields.io/badge/Demo-offline-6554C0" alt="离线演示" /></a>
-</p>
+**面向电商数据分析的可控 Text-to-SQL 多智能体框架**
 
-<p align="center">
-  <a href="#agent-设计">Agent 设计</a> ·
-  <a href="#项目结构">项目结构</a> ·
-  <a href="#本地部署">本地部署</a> ·
-  <a href="#接入模型">接入模型</a> ·
-  <a href="#网页对话">网页对话</a> ·
-  <a href="#会话与追踪">会话与追踪</a> ·
-  <a href="#运行测试">运行测试</a>
-</p>
+*Controllable Multi-Agent Text-to-SQL Framework for E-Commerce Data Analytics*
 
-DataPilot-Agent 将自然语言问题转换为 SQL，在只读 SQLite 中查询订单和退款，返回查询表格、两月经营对比或多月指标汇总。模型负责生成候选 SQL，程序负责权限检查、执行、重试和月度结果核对。
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![SQLite](https://img.shields.io/badge/SQLite-Read--Only-003B57?logo=sqlite&logoColor=white)](src/datapilot_agent/resource/sqlite_db.py)
+[![Demo](https://img.shields.io/badge/Demo-Offline%20Ready-6554C0)](scripts/demo.py)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-想先验证环境，可以直接[运行离线演示](#本地部署)。配置好模型后，可以使用[命令行](#命令行问答)或[网页对话](#网页对话)。
+</div>
 
-## Agent 设计
+---
 
-### 整体架构与调用流程
+## 目录
+
+- [项目简介](#项目简介)
+- [核心功能](#核心功能)
+- [系统架构](#系统架构)
+- [项目文件树结构](#项目文件树结构)
+- [环境要求与配置](#环境要求与配置)
+- [快速开始](#快速开始)
+- [业务核对与验证体系](#业务核对与验证体系)
+- [会话记忆与链路追踪](#会话记忆与链路追踪)
+- [运行测试](#运行测试)
+- [参与贡献与协议](#参与贡献与协议)
+
+---
+
+## 项目简介
+
+在真实的电商经营数据分析（Text-to-SQL）场景中，直接让大语言模型生成并执行 SQL 往往面临四大工程痛点：
+
+1. **业务口径漂移与关联放大**：一对多关联（如订单表关联多笔退款记录）容易重复累加实付金额，时间边界、退款归属与金额精度（整数分）稍有偏差就会导致静默算错。
+2. **权限越界与执行失控**：缺乏受限执行边界时，模型生成的 SQL 可能访问未授权表列、调用危险函数、执行多语句写操作，或触发慢查询与海量结果返回。
+3. **多轮追问上下文断裂**：用户频繁进行简短追问（如“那 4 月呢？”、“改成退款金额”、“和上月比”），缺少结构化业务记忆会导致口径继承错误或盲目补零。
+4. **修复失控与黑盒难排查**：错误重试缺乏预算与熔断约束易陷入死循环，且模型调用、SQL 执行、缓存复用与探针复查混杂在一起，线上故障难以定位。
+
+**DataPilot-Agent** 将自然语言分析请求转化为安全、可验证的 SQL 查询与多维汇总。框架坚持**“模型负责生成候选 SQL，程序负责权限检查、预算控制、可控修复、业务核对与全链路追踪”**的设计原则，既支持零密钥、纯 CPU 的离线演示与回归验证，也可接入本机微调模型（配套 `DataPilot-RL` / `vLLM`）或远程 OpenAI / Anthropic 接口，通过命令行、Python SDK 或本机网页界面提供可靠的数据分析服务。
+
+---
+
+## 核心功能
+
+- **受限只读执行与细粒度授权**：所有模型生成的 SQL 统一经由 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询，按表、列和函数授权（预检 + SQLite 授权回调双重把关），默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
+- **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
+- **可控 SQL 自修复与风险探针复查**：按预算限制 SQL 生成与修复次数，重复 SQL 触发同一错误即熔断；提供 `F / H / I` 三种复查策略，针对单月净销售额可通过隔离内存[探针](src/datapilot_agent/verification/probe.py)检测拆分退款、同额无退款订单与月末边界等高风险陷阱，发现反例即触发修订。
+- **三层会话记忆与自然追问**：在进程内按会话严格隔离 `ConversationMemory`（对话轮次）、`BusinessMemory`（已确认与待补充业务条件）和 `ExecutionMemory`（单次根请求执行缓存与失败集），自然承接月份、指标与比较方式追问。
+- **统一中间件守卫与全链路预算**：通过 [`MiddlewarePipeline`](src/datapilot_agent/core/middleware.py) 与 [`sql_guards`](src/datapilot_agent/core/sql_guards.py) 统一处理动作权限、工具/SQL 预算、循环熔断、模型契约校验与端到端单调时钟截止时间，并绑定数据快照与授权版本。
+- **脱敏全链路追踪与离线诊断**：内置 [`Tracer`](src/datapilot_agent/tracer/tracer.py) 自动将脱敏 Span 与链路汇总写入 JSONL（不落盘原始问题、SQL、查询结果与密钥），配套 [`scripts/trace.py`](scripts/trace.py) 离线命令行工具，支持调用树还原、耗时分位数统计与错误归因排查。
+
+---
+
+## 系统架构
+
+### 1. 整体架构与调用流程
 
 ![DataPilot-Agent 整体架构。主模型可直接委派查询或由 PlannerAgent 拆分任务，命令行直接进入 ChatSession。两条路径共用澄清、SQL 生成、只读执行和结果核对流程。](docs/agent-architecture.svg)
 
-[查看大图](docs/agent-architecture.svg) · 实线表示调用或处理顺序，橙色虚线表示 SQL 修复。结果沿调用路径返回。
+> [查看大图](docs/agent-architecture.svg) · 实线表示调用或处理顺序，橙色虚线表示 SQL 修复，结果沿调用路径返回。
 
-- **直接问答**时，命令行或 Python 代码通过 `ChatSession` 提交问题，跳过主模型调度。
-- **主模型调度**时，`MainAgent` 可直接回答或请求澄清。需要查数时，单项查询和两月对比交给 `SalesTool`，多月分析先由 `PlannerAgent` 按指标拆解，再逐项调用同一个工具。
+- **直接问答路径**：命令行或 Python 代码通过 `ChatSession` 直接提交问题，跳过主模型调度，由 `UserProxyAgent` 转交 `SQLAnalystAgent` 与 `AgentTeam` 执行。
+- **主模型调度路径**：[`MainAgent`](src/datapilot_agent/agents/main_agent.py) 通过 [`MainClient`](src/datapilot_agent/llm/main_client.py) 判断直接回复、请求澄清或委派工具。单项查询与两月对比交给 `SalesTool`，多月分析先由 `PlannerAgent` 按指标拆解，再逐项调用并核对。
 
-例如，查询“2024 年上半年哪个月净销售额最高，同时看看订单数”时，主模型给出起止月份和两项指标。`PlannerAgent` 分别查询每月净销售额和订单数，检查月份是否齐全，再找出净销售额最高的月份及对应订单数。若某项结果缺少月份，规划器保留已完成的指标，只为缺失的那一项调整查询方式。
+| 主模型工具 | 输入参数 | 核心用途 |
+| :--- | :--- | :--- |
+| `query_sales` | `question`（完整自然语言问题） | 查询单项指标，或将复杂问题拆成多个子查询 |
+| `compare_months` | `target`、`baseline`（`YYYY-MM`） | 对比两个完整自然月的全库订单数、实付、退款和净销售额 |
+| `plan_monthly` | `start`、`end`（含首尾月）与 `steps` | 由 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 逐项查询各月净销售额、订单数、退款或实付（最多 4 项） |
 
-### 如何装配一个 Agent
+### 2. 单次 SQL 查询执行链路
 
-[ConversableAgent](src/datapilot_agent/core/base_agent.py) 每个实例绑定一个请求。调用 `bind()` 绑定上下文、记忆、可选客户端、动作和中间件，再用 `build()` 校验依赖并创建流程。重复构建复用同一流程。调用 `receive(request)` 会进入 `generate_reply()`，状态依次为 `NEW → BOUND → BUILT → RUNNING → BUILT`。异常退出也会恢复到 `BUILT`。同一实例不能重绑或重入，新请求请创建新实例。
+![SQL 专家处理查询、执行校验和有限重试的流程](docs/query-flow.svg)
 
-安装项目后，可在 Python 中运行下面的 [DateAgent](src/datapilot_agent/agents/date_agent.py) 示例。它只调用本地月份偏移工具，无需建库或配置模型。`"mock"` 是上下文中的版本标识，客户端传入 `None`。
+| 阶段 | 核心组件 | 处理方式 |
+| :--- | :--- | :--- |
+| **明确问题** | [`ClarifyAction`](src/datapilot_agent/action/clarify_action.py) | 按规则识别越权请求、缺失数据与待补充比较条件；按会话已确认主题补全简短追问 |
+| **生成 SQL** | [`SQLAnalystAgent`](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权 Schema 与业务口径提交模型；中间件校验请求编号、模型版本与终态，拦截空 SQL 与截断响应 |
+| **执行查询** | [`SQLAction`](src/datapilot_agent/action/sql_action.py) | 先查当前根请求执行缓存，再经 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询（默认 2 秒 / 100 行上限） |
+| **单月复查** | [`VerifyAction`](src/datapilot_agent/action/verify_action.py) | 按复查策略筛选高风险单月净销售额候选，使用隔离内存合成数据探针检测口径漏洞，反例可触发修订 |
+| **两月核对** | [`MonthlyAction`](src/datapilot_agent/action/monthly_action.py) | 比对模型候选与固定参考口径，以整数分核对月份、列数与变化幅度，不一致或耗尽修复预算时回退参考结果 |
+| **返回结果** | [`RenderAction`](src/datapilot_agent/action/render_action.py) | 统一输出 Markdown 表格、对比摘要与探针警告，合法空结果正常返回 |
+
+<details>
+<summary><b>点击展开：进阶架构细节（Agent 生命周期装配、ActionExecutor、中间件守卫与资源授权）</b></summary>
+
+#### 1. Agent 生命周期与自定义角色装配
+[`ConversableAgent`](src/datapilot_agent/core/base_agent.py) 每个实例绑定一个请求：调用 `bind()` 绑定上下文、记忆、可选客户端、动作和中间件，调用 `build()` 校验依赖并创建流程（重复构建复用同一流程），调用 `receive(request)` 进入 `generate_reply()`，状态依次流转 `NEW → BOUND → BUILT → RUNNING → BUILT`（异常退出亦恢复至 `BUILT`）。同一实例禁止重绑或重入，新请求需新建实例。
+
+- [`默认单动作流程`](src/datapilot_agent/core/workflow.py) 仅在 `requires_model = True` 时执行 `thinking`，随后执行 `act`；成功时由 `review` 检查并通过后才调用 `finalize`。澄清、不支持、拒绝与失败直接返回，不自动重试也不自动写入对话历史。
+- 每次 `act` 收到一个 [`AgentRuntime`](src/datapilot_agent/core/agent_runtime.py)，可通过 `runtime.execute_action(self.action, payload)` 执行一次动作并原样返回结果，退出 `act` 后执行入口即失效。框架面向可信同步角色代码，不隔离任意 Python 代码。
+- 接入[通用文本模型](tests/test_non_sql_agent.py)时需声明 `requires_model = True` 与 `response_type`，客户端 `provider`、`model`、`prompt_version` 须与上下文一致，`generate(request, *, timeout)` 接收剩余阶段预算（秒），请求/响应匹配 `request_id`、`model_version`、`source` 且 `finish_reason == "stop"`。
+
+以下最小示例展示了本地 [`DateAgent`](src/datapilot_agent/agents/date_agent.py) 的装配与运行（无需建库或配置模型）：
 
 ```python
 from datapilot_agent.action.tool_action import ToolAction
@@ -55,32 +110,10 @@ assert result.status == "success"
 print(result.data.value.month)  # 2024-12
 ```
 
-[默认单动作流程](src/datapilot_agent/core/workflow.py) 仅在角色需要模型时执行 `thinking`，随后运行 `act`。成功时由 `review` 检查数据，通过后才调用 `finalize`。澄清、不支持、拒绝和失败都会直接返回，即使标记为可重试也不会自动重试。流程不会自动写入对话历史。
+#### 2. 动作规格注册与 `ActionExecutor`
+每个 SQL 请求通过[动作装配](src/datapilot_agent/core/sql_action_bindings.py)将五种动作注册到同一个 [`ActionExecutor`](src/datapilot_agent/action/executor.py)。不可变的 `ActionSpec` 绑定动作实例与精确的[输入](src/datapilot_agent/action/payloads.py) / [输出](src/datapilot_agent/action/results.py)类型；执行器在运行前后校验实例身份与类型契约，权限、预算与追踪交由中间件管道。SQL 专家在 `build()` 时创建 [`AgentTeam`](src/datapilot_agent/core/team.py) 并通过 `bind(..., workflow_config=SQLWorkflowConfig(...))` 注入时钟、事件回调、复查策略、探针资源与缓存清理选项（`ChatSession` 设置 `release_execution=True`，底层固定回放默认 `False`）。
 
-自定义角色需声明请求类型和动作输入、输出类型，并显式授权新的动作名。每次 `act` 都会收到一个 [AgentRuntime](src/datapilot_agent/core/agent_runtime.py)，可读取上下文、尝试序号和候选编号，检查预算，并通过 `runtime.execute_action(self.action, payload)` 执行一次动作。必须原样返回这次调用的结果，退出 `act` 后执行入口失效。框架只适用于可信的同步角色代码，不能隔离任意 Python 代码。
-
-接入[通用文本模型](tests/test_non_sql_agent.py)时，设置 `requires_model = True` 并声明 `response_type`。客户端的 `provider`、`model`、`prompt_version` 要与上下文一致，`generate(request, *, timeout)` 接收剩余阶段预算（秒）。请求和响应都要携带匹配的 `request_id` 和 `model_version`，响应还要匹配 `source` 且 `finish_reason == "stop"`。文本字段由角色定义，示例用 `content`。超时或契约不符时不会执行后续动作。
-
-### 一次查询如何执行
-
-[ChatSession](src/datapilot_agent/qa.py) 为每个问题创建请求，由 `UserProxyAgent` 转交给 `SQLAnalystAgent`。[AgentTeam](src/datapilot_agent/core/team.py) 用独立的 `RunState` 记录本次请求的生成次数、查库次数、缓存命中和停止原因。
-
-每个 SQL 请求通过 [动作装配](src/datapilot_agent/core/sql_action_bindings.py) 把五种动作注册到同一个 [ActionExecutor](src/datapilot_agent/action/executor.py)。不可变的 `ActionSpec` 绑定动作实例和精确的输入输出类型。执行器在运行前核对实例身份和[输入类型](src/datapilot_agent/action/payloads.py)，并检查动作返回的[结果类型](src/datapilot_agent/action/results.py)。权限、预算和追踪仍由中间件管道处理。每个动作通过 `run(context, payload)` 返回 `ActionOutput`。模型生成与重试由团队调度。
-
-SQL 专家在 `build()` 时直接创建 `AgentTeam`，由团队统一管理重试预算。每次 `act` 只提交当前候选的查询动作。调用 `bind(..., workflow_config=SQLWorkflowConfig(...))` 可传入时钟、事件回调、复查策略、探针资源、样本编号及缓存清理选项。复查策略须与上下文一致。`ChatSession` 设置 `release_execution=True`，请求结束后释放执行缓存。底层固定回放保留原位置参数和默认值 `False`，允许复用同一请求的执行记录。旧 SQL 回放客户端仍可提供 `generate(request)`，在线客户端需支持关键字参数 `timeout`。
-
-![SQL 专家处理查询、执行校验和有限重试的流程](docs/query-flow.svg)
-
-| 阶段     | 组件                                                        | 处理方式                                                                                                                                                 |
-| -------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 明确问题 | [ClarifyAction](src/datapilot_agent/action/clarify_action.py)    | 按规则识别越权请求、缺失的数据和需要补充的比较条件。按当前会话已确认的主题补全简短的月份追问。                                                                     |
-| 生成 SQL | [SQLAnalystAgent](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权表结构和业务口径交给模型。中间件检查请求编号、模型版本和生成状态，拦截空 SQL 和截断响应。                                                    |
-| 执行查询 | [SQLAction](src/datapilot_agent/action/sql_action.py)        | 先查缓存，再通过 [SQLiteResource](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询。数据库按表、列和函数授权，默认限时 2 秒，最多返回 100 行。 |
-| 单月复查 | [VerifyAction](src/datapilot_agent/action/verify_action.py) | 启用复查时按策略选择候选，用合成数据检查净销售额口径。反例可触发修订，探针故障会随结果显示警告。 |
-| 两月核对 | [MonthlyAction](src/datapilot_agent/action/monthly_action.py) | 比对候选与参考结果并计算变化，金额使用整数分。 |
-| 返回结果 | [RenderAction](src/datapilot_agent/action/render_action.py)  | 将查询结果、比较摘要与警告一起输出，空结果正常返回。                                                                       |
-
-开发时，旧的 `run(context, sql)` 和 `run(result)` 分别改用 `SQLInput` 和 `RenderInput`。以下离线示例用一行模拟数据单独注册并执行渲染动作。
+单独注册并执行渲染动作示例：
 
 ```python
 from datapilot_agent.action import ActionExecutor, ActionSpec
@@ -99,101 +132,173 @@ output = executor.execute(context, renderer, RenderInput(result))
 print(output.data.content if output.status == "success" else output.message)
 ```
 
-**修复预算**包含首次生成。离线演示只生成一次，命令行和网页默认每个 SQL 子任务最多生成两次。遇到可修复的字段或语法错误时，模型会收到上次 SQL 和错误提示。相同 SQL 再次出现相同错误时停止重试。权限拒绝、超时和结果超限直接终止查询。
+#### 3. 中间件守卫、预算限制与数据/授权版本
+- **守卫与预算**：[`MiddlewarePipeline`](src/datapilot_agent/core/middleware.py) 统一处理权限、预算、循环拦截、追踪与异常分类；[`sql_guards`](src/datapilot_agent/core/sql_guards.py) 追加校验 SQL 契约与动作权限。修复预算包含首次生成（离线演示 1 次，命令行/网页默认 2 次），相同 SQL 再次触发相同错误即停止重试；权限拒绝、超时与结果超限直接终止。
+- **工具链路配额**：主模型单轮最多处理 4 次工具动作（同轮多查询先校验剩余名额是否足够整批）；进入月度规划后同一请求累计最多查询 8 次（含主模型已发起查询），拆段查询前校验是否剩余 2 个名额。工具动作计数、SQL 生成尝试次数与实际查库次数各自独立统计。
+- **上下文与版本绑定**：子请求继承根请求的单调时钟起点、资源标签与授权，且只能收紧超时、尝试次数、行数或截止时间。会话追踪使用进程内不透明的 `snapshot_id`（默认基于 SQLite 主库与 WAL 文件状态识别更新，外部快照可通过 `SQLiteResource(..., data_version=...)` 声明）与 `permission_version`（基于策略、Schema、工具与执行限制计算）。
 
-### 中间件如何约束查询
+#### 4. 资源授权策略与本地工具调用
+`ChatSession` 初始化时注册并冻结业务库、Schema、独立探针与本地工具（默认演示配置允许 `month_offset`，月份格式 `YYYY-MM`，偏移 `-1200 ~ 1200`）。自定义本地工具通过 `ToolResource.register(ToolSpec(...))` 注册，冻结后可显式调用（不会扩展 `MainAgent` 对外工具列表）。
 
-[中间件管道](src/datapilot_agent/core/middleware.py) 统一执行动作的权限、预算、循环检查、追踪和异常分类。通用模型守卫核对请求和响应身份以及生成终态。[SQL 专用守卫](src/datapilot_agent/core/sql_guards.py) 另外校验 SQL 生成契约及动作权限，原有守卫导入路径仍可用。SQL 循环熔断直接使用执行记忆中当前请求的失败集合，进入修订时记录一次 SQL 与错误码，其他 SQL 子任务拥有各自的失败记录。
+```python
+from pathlib import Path
+from datapilot_agent.resource import ResourcePolicy
+from datapilot_agent.resource.sqlite_db import SQLiteResource
 
-主代理与 SQL 团队通过同一个动作规格工厂创建独立的澄清动作。继承主题、补充条件等直接走 SQL 的追问会一次性复用同一会话与请求内的解析结果，并保留 `memory.resolve` 和适用的 `memory.merge` 追踪。入口澄清失败时记录本次请求失败并终止。普通查询和规划子任务按自己的问题解析，SQL 执行前仍经过权限检查。
+# 显式传入 ResourcePolicy 时默认不授权任何工具
+policy = ResourcePolicy(
+    allowed_columns={"orders": ("day",)},
+    allowed_tools={"month_offset"},
+    max_rows=20,
+)
+db = SQLiteResource(Path("data/demo.db"), policy=policy)
+print(db.schema.tables())  # ['orders(day)']
+```
 
-主代理和规划器通过已注册的动作委派查数、两月比较与月度规划，后置钩子可观察结构化结果。主模型链路默认最多处理四次工具动作。模型在同一轮返回多项查询时，管道先确认剩余名额足以处理整批，再逐项执行和计数。进入月度规划后，同一请求最多查询八次，包含主模型已发出的查询。规划器需要拆成两段查询时，先检查是否还剩两个名额，预算不足时在首段前停止。重复查询触发循环拦截，已经执行的结果仍可展示。工具动作的计数与 SQL 生成尝试次数、实际数据库执行次数各自独立。
+在已有 `ChatSession` 上显式调用本地工具并查看统计：
 
-### 请求上下文与限制
+```python
+out = session.invoke_tool("month_offset", {"month": "2025-01", "offset": -1})
+print(out.data.value.month)  # 2024-12
+print(session.last_state.resource_stats["date_tools"].handler_calls)  # 1
+print(session.tracer.summaries[-1]["resources"])
+```
 
-`ChatSession` 在构造时确定模型、执行和整轮时间限制。显式传入的旧构造参数优先于 `OnlineConfig` 中对应的默认值，SQL 超时和行数还受资源自身上限约束。`max_attempts`、`llm_timeout`、`prompt_version` 和 `request_timeout` 等会话属性供读取。调用 `root_context()` 时会冻结当前复查配置，提交时复查配置须与会话相符。
+> 说明：业务库与探针均受 2 秒、100 行和请求剩余时间约束；表与函数权限在预检阶段拦截（不产生驱动调用），列权限由 SQLite 授权回调执行。客户端与会话显式选用以 `schema-v2` 结尾的提示版本时，SQL 请求规则会追加字段类型、单位和关联粒度描述。
 
-子请求继承根请求的计时起点、资源标签和授权。子请求可以收紧模型超时、生成次数、SQL 超时、行数与截止时间。同角色使用同一模型和提示版本，跨角色可声明各自的模型和提示版本。外部传入的总预算须使用同一个单调时钟，起点不得晚于当前时间，排队时间计入预算。同步步骤在调用前后检查截止时间，并将剩余时间传给支持超时的客户端。阻塞调用仍需自行遵守超时，框架会丢弃逾期返回的结果。
+</details>
 
-会话追踪使用不透明的 `snapshot_id` 和 `permission_version`，标签只在同一进程内可比较。默认 SQLite 快照根据主库和 WAL 的文件状态识别普通更新，文件状态检测无法提供跨查询的事务快照。使用 `SQLiteResource(..., data_version=...)` 时，调用方需随外部数据快照更新版本并重新绑定资源。自定义资源若没有声明数据版本能力，使用会话内资源标签，同一实例的数据变化需要由资源自己发布。授权标签依据已知的策略、表结构、工具和执行限制计算，未知策略按会话隔离。
+---
 
-### 两月对比如何核对
-
-例如，先问“净销售额下降多少？”，再补充“2025年4月比3月，按百分比”。团队先让模型生成候选 SQL，再按固定口径查询参考值。两次查询都经过 `SQLAction`，相同 SQL 可命中同一请求的缓存。`MonthlyAction` 核对月份、列数和各项整数值。结果一致时采用模型结果，结果不一致或可修复错误耗尽预算时采用参考结果。权限拒绝和超时直接停止，缺失月份不补零。
-
-| 演示库指标 | 2025 年 3 月 | 2025 年 4 月 |
-| ---------- | -----------: | -----------: |
-| 订单数     |            2 |            1 |
-| 实付金额   |       150 元 |        70 元 |
-| 退款金额   |        15 元 |         0 元 |
-| 净销售额   |       135 元 |        70 元 |
-
-**净销售额下降 65 元（48.15%）。** 订单少了 1 单，平均每单实付从 75 元降至 70 元，实付总额减少 80 元。退款减少 15 元，抵消了部分降幅。仅凭这三笔订单无法判断订单量下降的原因。
-
-这项核对只覆盖能识别的两月查询，普通 SQL 即使执行成功，也可能选错统计口径。
-
-### 可选的主模型调度
-
-[MainAgent](src/datapilot_agent/agents/main_agent.py) 可以直接回答、请求澄清，或通过 [MainClient](src/datapilot_agent/llm/main_client.py) 选择工具。主模型需要支持工具调用，命令行问答可独立运行。
-
-| 工具               | 输入                                           | 用途                                                                                                                |
-| ------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `query_sales`    | `question`，一条完整的自然语言问题           | 查询单项指标，或将复杂问题拆成多个子查询                                                                            |
-| `compare_months` | `target` 和 `baseline`，格式为 `YYYY-MM` | 对比两个完整自然月的全库订单数、实付、退款和净销售额                                                                |
-| `plan_monthly`   | `start`、`end`（含首尾月）和 `steps`     | [PlannerAgent](src/datapilot_agent/agents/planner.py) 按计划逐项查询各月的净销售额、订单数、退款或实付，最多选择四项 |
-
-普通查询每轮最多调用四次工具，重复子问题会提前停止，同轮相同 SQL 可复用结果。工具调用次数、生成 SQL 的次数和查库次数分别统计。比如一次月度对比可能只生成一条 SQL，却需要查库两次。
-
-### 多月分析与重新规划
-
-`PlannerAgent` 支持连续 1 至 24 个月的全库统计，每次计划最多选择四个不同指标。它会检查每个月是否恰好返回一行、数值是否为整数。如果同时查询了实付、退款和净销售额，还会逐月核对“实付 − 退款 = 净销售额”。
-
-遇到缺月、格式不符、查询超限或 SQL 修复失败时，主模型可以改用起止日期筛选，或将时间范围拆成两段。每个计划最多重新规划两次，累计最多委派八次子查询。权限拒绝会立即终止计划。重试后仍缺少月份时，程序停止汇总，不把缺失值当零。
-
-## 项目结构
+## 项目文件树结构
 
 ```text
 DataPilot-Agent/
-├── configs/                  # 运行配置与对照实验设计
-├── src/datapilot_agent/
-│   ├── core/                 # Team 编排、RunState、上下文与中间件
-│   ├── agents/               # MainAgent、用户代理、澄清与 SQL 分析
-│   ├── action/               # 查询执行与表格渲染
-│   ├── resource/             # 授权 Schema、只读查询、隔离探针与本地工具
-│   ├── memory/               # 对话轮次、业务条件与请求执行记录
-│   ├── tracer/               # 请求耗时记录与 JSONL 导出
-│   ├── llm/                  # Mock、本地模型、OpenAI、Anthropic 和生成契约
-│   ├── web.py                # 本机 HTTP 服务与会话管理
-│   ├── web_static/           # 对话页面、样式与实时事件展示
-│   └── qa.py                 # ChatSession 与单题入口
-├── scripts/
-│   ├── init_demo_db.py       # 初始化演示数据库
-│   ├── chat.py               # 单模型命令行
-│   ├── web_chat.py           # 启动网页对话
-│   └── demo.py               # 运行固定查询
-├── data/                     # 本地 SQLite 演示库
-├── reports/                  # 本地运行生成的追踪记录
-├── tests/                    # 单元测试与演示回归测试
-├── pyproject.toml            # Python 包与依赖
-└── README.md
+├── AGENTS.md                       # AI 协作与仓库开发规范（测试、安全边界与同步约定）
+├── LICENSE                         # MIT 开源协议
+├── README.md                       # 项目说明文档（当前文件）
+├── pyproject.toml                  # Python 包元数据与依赖声明（Python >= 3.11）
+├── .env.example                    # 环境变量配置模板（模型服务、密钥与在线参数覆盖）
+├── configs/                        # 运行与评测 YAML 配置
+│   ├── default.yaml                # 在线入口默认超时、重试、只读执行与复查策略配置
+│   └── study.yaml                  # A~I 九组对照评测配置设计
+├── contracts/v1/                   # 离线接口契约 JSON Schema 与固定样例（对齐 DataPilot-RL）
+├── docs/                           # 架构与流程图资源
+│   ├── agent-architecture.svg      # 多智能体整体架构与双路径调用图
+│   └── query-flow.svg              # SQL 专家查询、校验与有限重试流程图
+├── src/datapilot_agent/            # 核心框架源码
+│   ├── core/                       # ConversableAgent、Team 编排、RunState、Context、Middleware 与预算
+│   ├── agents/                     # MainAgent、PlannerAgent、SQLAnalystAgent、Clarifier、Verifier、DateAgent 等
+│   ├── action/                     # ActionExecutor、ActionSpec、SQL/Clarify/Verify/Monthly/Render/Tool 动作
+│   ├── resource/                   # ResourcePolicy、只读 SQLiteResource、Schema、隔离探针与本地工具注册
+│   ├── memory/                     # SessionMemory、ConversationMemory、BusinessMemory、ExecutionMemory 与追问解析
+│   ├── verification/               # 单月净销售额风险打分（risk）、策略筛选（policy）与内存探针（probe）
+│   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
+│   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
+│   ├── web.py                      # 本机 HTTP 对话服务与内存会话管理
+│   ├── web_static/                 # 网页对话前端界面、样式与实时步骤流展示
+│   └── qa.py                       # ChatSession 统一会话与单题调用入口
+├── scripts/                        # 命令行与服务入口脚本
+│   ├── demo.py                     # 零密钥 CPU 离线演示入口
+│   ├── init_demo_db.py             # 初始化或增量补全演示 SQLite 数据库
+│   ├── chat.py                     # 单模型命令行单题 / 交互式问答入口
+│   ├── web_chat.py                 # 启动本机网页对话服务（127.0.0.1:7860）
+│   ├── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
+│   └── run_eval.py                 # 九组对照评测入口（脚手架）
+├── data/                           # 本地 SQLite 演示库目录（自动生成 data/demo.db）
+├── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
+└── tests/                          # 单元测试、契约校验与端到端离线回归测试集
 ```
 
-## 本地部署
+---
 
-### 在 CPU 上运行离线演示
+## 环境要求与配置
 
-使用 Python 3.11+ 和 Conda，无需模型权重、GPU 或 API 密钥。已有项目和已安装依赖的环境时，在仓库根目录运行最后一行即可。
+### 1. 运行模式与环境要求
+
+| 配置项 | 离线演示与回归测试 | 本机 SQL 模型模式 | 远程 API / 双模型网页模式 |
+| :--- | :--- | :--- | :--- |
+| **Python 环境** | Python 3.11+（推荐 Conda） | Python 3.11+（推荐 Conda） | Python 3.11+（推荐 Conda） |
+| **硬件依赖** | 仅 CPU，无需 GPU | 需另启本机推理服务（如 `DataPilot-RL` / `vLLM`，通常需 GPU） | 仅 CPU，需可访问 HTTPS 模型接口 |
+| **模型与密钥** | 无需模型权重或 API Key（内置 Mock） | 回环地址推理服务（`127.0.0.1`），无需外部密钥 | OpenAI / Anthropic 兼容 API Key；双模型主模型需支持 `tools` / `tool_calls` |
+| **适用入口** | `scripts/demo.py`、`unittest`、`scripts/trace.py` | `scripts/chat.py`、`scripts/web_chat.py`（本地查询模式） | `scripts/chat.py`、`scripts/web_chat.py`（双模型对话模式） |
+
+### 2. 克隆仓库与安装依赖
 
 ```bash
+# 1. 克隆仓库并进入目录
 git clone https://github.com/0xbliss300/DataPilot-Agent.git
 cd DataPilot-Agent
+
+# 2. 创建并激活 Conda 环境
 conda create -n datapilot-agent python=3.11 -y
 conda activate datapilot-agent
+
+# 3. 安装本项目（如需运行完整测试集，请安装 test 扩展依赖）
 python -m pip install -e .
+python -m pip install -e ".[test]"
+```
+
+### 3. 环境变量与模型接入配置
+
+运行在线命令行或网页对话前，在仓库根目录复制模板并按需填写 `.env`（**系统环境变量优先级高于 `.env`**，密钥仅保留在本机，切勿提交到仓库）：
+
+```bash
+# Linux / macOS
+cp .env.example .env
+
+# Windows PowerShell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+- **方式 A：接入本机 SQL 模型**（客户端仅连接回环地址，可搭配 `DataPilot-RL` 的 `python -X utf8 -m datapilot.serve` 或兼容 vLLM 服务）：
+
+```ini
+LLM_PROVIDER=local
+LOCAL_BASE_URL=http://127.0.0.1:8000/v1
+LOCAL_MODEL=sft-v3-e2
+```
+
+- **方式 B：接入远程 SQL 模型**（远程地址须使用 HTTPS，填写 API 根地址如含 `/v1`，客户端自动拼接 `/chat/completions` 或 `/messages`）：
+
+| `LLM_PROVIDER` | 协议 | 在 `.env` 中填写的必填项 |
+| :--- | :--- | :--- |
+| `openai` | Chat Completions | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` |
+| `anthropic` | Messages | `ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_API_KEY` |
+
+- **方式 C：网页双模型对话模式**（本地 SQL 专家 + 远程支持 `tools` 的主模型）：保持 `LLM_PROVIDER=local` 并填写本机 SQL 模型项，同时填写 `OPENAI_BASE_URL`、`OPENAI_MODEL` 和 `OPENAI_API_KEY`。
+
+<details>
+<summary><b>点击展开：在线参数优先级与 <code>configs/default.yaml</code> 配置项说明</b></summary>
+
+命令行与网页启动时按以下优先级读取运行参数：**显式命令行/构造参数 > 进程环境变量 > 本地 `.env` > [`configs/default.yaml`](configs/default.yaml) > 内置默认值**（服务地址与密钥只从环境或 `.env` 读取）。离线演示与批次评测沿用各自独立预算。
+
+| 配置项 | 默认值 | 对应环境变量 |
+| :--- | :---: | :--- |
+| 整轮请求时间预算 | 120 秒 | `DATAPILOT_REQUEST_TIMEOUT` |
+| 单次模型调用超时 | 60 秒 | `DATAPILOT_LLM_TIMEOUT` |
+| 单次 SQL 执行超时 | 2 秒 | `DATAPILOT_SQL_TIMEOUT` |
+| 查询返回行数上限 | 100 | `DATAPILOT_MAX_ROWS` |
+| 每个 SQL 子任务生成次数上限 | 2 | `DATAPILOT_MAX_ATTEMPTS` |
+| 复查策略 / 风险阈值 / 复查比例 | `F` / `0.5` / `0.3` | `DATAPILOT_STRATEGY`、`DATAPILOT_RISK_THRESHOLD`、`DATAPILOT_PROBE_BUDGET_RATIO` |
+
+> 示例：`python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "查询订单数"` 会将本轮主模型、重规划、SQL 修订、核对与探针共享的总预算设为 30 秒。网页端从等待模型队列开始计时，逾期返回结果会被框架丢弃并停止后续任务。
+
+</details>
+
+---
+
+## 快速开始
+
+### 第一步：在 CPU 上运行离线演示
+
+无需配置任何模型或密钥，在仓库根目录执行以下命令即可验证环境：
+
+```bash
 python -X utf8 scripts/demo.py
 ```
 
-脚本使用固定的 Mock 响应，不读取模型配置。首次运行会创建 `data/demo.db`（2023 年 11 月至 2025 年 4 月，共 144 笔合成订单和 59 条退款）。已有旧演示库可先备份，再运行 `python -X utf8 scripts/init_demo_db.py` 追加缺失月份，已存在订单的月份保持原样。后续运行复用已有数据库。使用默认样例数据时，终端输出如下。
+首次运行会自动创建 `data/demo.db`（覆盖 2023 年 11 月至 2025 年 4 月，共 144 笔合成订单与 59 条退款；已有旧库可先备份后运行 `python -X utf8 scripts/init_demo_db.py` 增量补齐缺失月份）。预期输出如下：
 
 ```text
 provider=mock max_attempts=1 sql_timeout=2s max_rows=100
@@ -203,25 +308,17 @@ source=mock request_id=demo-001 executions=1
 | 13500 |
 ```
 
-`executions=1` 表示本次运行实际查询了一次 SQLite。每次启动脚本都会创建新的会话记忆。
-
-### 核对演示结果
-
-> 2025 年 3 月净销售额是多少？
-
-演示按下单月统计，扣除这些订单的全部成功退款。下表列出 2025 年 3 月和 4 月的三笔订单，其中一笔在 4 月 1 日下单，因此只计入前两笔。
-
-| 下单日期       | 实付（分） | 成功退款（分） | 计入 3 月净销售额（分） |
-| -------------- | ---------: | -------------: | ----------------------: |
-| 2025-03-01     |     10,000 |    1,000 + 500 |                   8,500 |
-| 2025-03-10     |      5,000 |              0 |                   5,000 |
-| 2025-04-01     |      7,000 |              0 |                       0 |
-| **合计** |            |                |        **13,500** |
-
-退款表没有退款日期，无法按退款发生月统计。第一笔订单分两次退款。查询先按订单汇总退款，再关联订单表，这样实付金额只计算一次。最终净销售额为 **135 元**。
+> `executions=1` 表示本次实际查询 SQLite 一次。示例问题为 **“2025 年 3 月净销售额是多少？”**：按下单月统计并扣除订单全部成功退款（退款表无退款日期，须先按 `order_id` 汇总退款再 `LEFT JOIN` 订单表，避免一对多关联放大实付金额），最终 3 月净销售额为 `8,500 + 5,000 = 13,500 分（135 元）`。
 
 <details>
-<summary>查看演示使用的 SQL</summary>
+<summary><b>点击展开：演示订单明细核对表与预设 SQL</b></summary>
+
+| 下单日期 | 实付（分） | 成功退款（分） | 计入 3 月净销售额（分） |
+| :--- | :---: | :---: | :---: |
+| `2025-03-01` | 10,000 | 1,000 + 500 | 8,500 |
+| `2025-03-10` | 5,000 | 0 | 5,000 |
+| `2025-04-01` | 7,000 | 0 | 0 |
+| **合计** | - | - | **13,500** |
 
 ```sql
 WITH r AS (
@@ -232,71 +329,26 @@ FROM orders o LEFT JOIN r ON o.id = r.order_id
 WHERE o.day >= '2025-03-01' AND o.day < '2025-04-01'
 ```
 
-`LEFT JOIN` 保留没有退款的订单，`COALESCE` 将缺失的退款金额按零处理。
+相关源码：[演示数据](src/datapilot_agent/resource/sqlite_db.py) · [预设口径与 SQL](src/datapilot_agent/llm/mock_client.py) · [演示入口](scripts/demo.py)
 
 </details>
 
-[演示数据](src/datapilot_agent/resource/sqlite_db.py) · [问题、业务口径与预设 SQL](src/datapilot_agent/llm/mock_client.py) · [演示入口](scripts/demo.py)
+### 第二步：命令行单题与多轮交互问答
 
-## 接入模型
+配置好 `.env` 后，使用 [`scripts/chat.py`](scripts/chat.py) 直接调用 SQL 专家（不经过 `MainAgent`）：
 
-`scripts/chat.py` 直接使用 SQL 专家，只需选择一个模型。它不调用 `MainAgent`，也不读取 `configs/default.yaml`。在仓库根目录创建 `.env`，已有文件时直接编辑。系统环境变量优先。
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-```
-
-### 本机 SQL 模型
-
-在 `.env` 中填写以下配置，模型名应与本机服务一致。客户端只连接回环地址。
-
-```dotenv
-LLM_PROVIDER=local
-LOCAL_BASE_URL=http://127.0.0.1:8000/v1
-LOCAL_MODEL=sft-v3-e2
-```
-
-如果使用配套的 DataPilot-RL，请在另一个终端进入该仓库，准备好 CUDA、Transformers、PEFT、服务依赖、基座模型和 V3-e2 LoRA 权重，再启动推理服务。已有兼容服务时可跳过这一步。
-
-```powershell
-conda activate datapilot-rl
-python -X utf8 -m datapilot.serve
-```
-
-### 远程 SQL 模型
-
-| `LLM_PROVIDER` | 协议             | 在 `.env` 中填写                                                 |
-| ---------------- | ---------------- | ------------------------------------------------------------------ |
-| `openai`       | Chat Completions | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY`          |
-| `anthropic`    | Messages         | `ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_API_KEY` |
-
-远程地址须使用 HTTPS。填写 API 根地址（通常含 `/v1`），客户端会追加 `/chat/completions` 或 `/messages`。请只使用可信服务，密钥保存在本机。模型会收到问题、表结构和业务规则，修复时还会收到上次 SQL 和错误提示。
-
-### 在线请求配置
-
-命令行与网页启动时按以下优先级读取配置。显式参数优先，其次是环境变量（同名时进程环境覆盖本地 `.env`），然后是 [configs/default.yaml](configs/default.yaml)，最后使用内置默认值。服务地址和密钥只从环境或 `.env` 读取。离线演示和批次评测沿用各自的预算。
-
-| 配置项 | 默认值 | 环境变量 |
-| --- | --- | --- |
-| 整轮请求时间 | 120 秒 | `DATAPILOT_REQUEST_TIMEOUT` |
-| 单次模型调用 | 60 秒 | `DATAPILOT_LLM_TIMEOUT` |
-| 单次 SQL 执行 | 2 秒 | `DATAPILOT_SQL_TIMEOUT` |
-| 查询返回行数上限 | 100 | `DATAPILOT_MAX_ROWS` |
-| 每个 SQL 子任务的生成次数上限 | 2 | `DATAPILOT_MAX_ATTEMPTS` |
-| 复查策略、风险阈值、复查比例 | F、0.5、0.3 | `DATAPILOT_STRATEGY`、`DATAPILOT_RISK_THRESHOLD`、`DATAPILOT_PROBE_BUDGET_RATIO` |
-
-例如，运行 `python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "查询订单数"`，本轮总预算为 30 秒。网页从等待模型队列开始计时。主模型、重规划、SQL 修订、核对和探针共用一个截止时间，每次调用最多使用剩余时间。旧客户端若不支持中途取消，程序在调用返回时丢弃超时结果并停止后续任务。
-
-### 命令行问答
-
-回到 DataPilot-Agent 根目录，在已激活的 `datapilot-agent` 环境中运行。第一条命令执行单题，第二条进入交互会话。
-
-```powershell
+```bash
+# 单题查询（每次新建独立会话）
 python -X utf8 scripts/chat.py "按月统计订单数和净销售额，单位为元"
+
+# 启用风险复查策略 I 并限制整轮预算 30 秒
+python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "2025年3月的净销售额，单位分"
+
+# 进入多轮交互会话（支持上下文追问与 /reset 重置）
 python -X utf8 scripts/chat.py
 ```
 
-在同一窗口中依次输入以下内容。前两轮应分别得到 13,500 分和 7,000 分。第三行重置会话，再问 4 月时应提示补充年份和指标，且不调用模型。
+在交互模式中依次输入以下内容，可验证年份/指标继承与会话重置行为（前两轮返回 `13,500` 分与 `7,000` 分，`/reset` 后追问“那 4 月呢？”会直接提示补充年份与指标，不触发模型调用）：
 
 ```text
 2025 年 3 月净销售额是多少，单位分？
@@ -306,25 +358,39 @@ python -X utf8 scripts/chat.py
 exit
 ```
 
-月份追问会沿用上一条成功问题中的年份和指标。单题命令每次创建新会话，测试连续追问时请使用交互模式。
+### 第三步：启动本机网页对话（支持双模型协作）
 
-### 在 Python 中调用 SQL 专家
+启动本机 SQL 推理服务并完成 `.env` 配置（`LLM_PROVIDER=local`；如需双模型模式另填 `OPENAI_*` 配置）后，启动本机网页服务：
 
-先运行离线演示创建数据库。以下代码在仓库根目录执行，用固定请求验证会话、SQL 执行和表格渲染。
+```bash
+python -X utf8 scripts/web_chat.py
+```
+
+在浏览器打开 `http://127.0.0.1:7860`，可实时查看调用步骤、生成 SQL、表格结果与资源调用统计：
+
+| 对话模式 | 推荐示例问题 | 默认演示库预期现象 / 核对要点 |
+| :--- | :--- | :--- |
+| **本地查询** | `2025 年 3 月净销售额是多少，单位分？` → 追问 `那 4 月呢？` | 依次返回 `13,500` 分与 `7,000` 分，验证追问继承 |
+| **双模型对话** | `2025 年 4 月相比 3 月净销售额为什么下降？结合订单数和退款分析。` | 净销售额下降 65 元（48.15%），退款减少 15 元抵消部分降幅 |
+| **双模型对话** | `2024 年上半年哪个月净销售额最高、哪个月最低？结合订单数和退款分析。` | 触发 `PlannerAgent` 多月拆解，查看各指标执行顺序与汇总结果 |
+
+> **会话与安全边界**：切换模式会开启独立对话，服务端内存最多保留 32 个会话；双模型模式仅向主模型发送本次问题、最近 6 轮可共享问答及业务规则（过滤本地 SQL 问答、拒绝与失败记录，普通查询最多回传 10 行）。请仅在本机使用并避免将端口暴露到公网。
+
+### 第四步：在 Python 代码中调用
 
 ```python
 from pathlib import Path
-
 from datapilot_agent.llm.mock_client import DEMO, MockLLMClient
 from datapilot_agent.qa import ChatSession
 from datapilot_agent.resource.sqlite_db import SQLiteResource
 
+# 1. 离线 Mock 快速验证（需先运行 scripts/demo.py 生成 data/demo.db）
 db = SQLiteResource(Path("data/demo.db"))
 session = ChatSession(MockLLMClient(), db, max_attempts=1)
 print(session.submit(DEMO, ["2025 年 3 月净销售额（分）"]))
 ```
 
-接入真实模型后，用下面的代码替换最后两行。每个用户独享一个会话，连续追问时复用同一实例。
+接入真实模型时，将客户端替换为 `ChatClient.from_env(Path(".env"))`（每个用户独享一个 `ChatSession` 实例以隔离会话）：
 
 ```python
 from datapilot_agent.llm.chat import ChatClient
@@ -334,169 +400,125 @@ print(session.ask("2025 年 3 月净销售额是多少，单位分？"))
 print(session.ask("那 4 月呢？"))
 ```
 
-## 单月净销售额复查
+---
 
-配置好模型后，可在命令行启用风险复查。离线回归使用固定 SQL，无需密钥。
+## 业务核对与验证体系
 
-```bash
-python -X utf8 scripts/chat.py --strategy I "2025年3月的净销售额，单位分"
-python -X utf8 -m unittest tests.test_verification -v
-```
+### 1. 单月净销售额风险复查与九组对照设计
 
-默认 F 只修复执行错误。在线 H 对适用请求以 30% 概率抽检，I 在风险分达到 0.5 时复查。规则关注退款明细关联、外连接右表过滤、金额去重和月末边界，只用于排序和触发。双月问题沿用原有核对流程。
+为避免“SQL 语法正确但业务口径算错”，框架内置基于规则风险打分与隔离内存探针的复查机制（支持通过 `python -X utf8 -m unittest tests.test_verification -v` 离线回归）：
 
-[探针](src/datapilot_agent/verification/probe.py) 仅支持演示库已知规则下的单月净销售额（整数分、单行单列）。两次内存查询检查拆分退款、同额无退款订单和下月首日。发现反例后在原生成预算内修订，修订后不再追加探针。未找到反例不能保证答案正确。探针运行失败时保留业务结果并提示。追踪中的 `probe_calls` 与业务 `sql_calls` 分开统计。
+- **策略 `F`（默认）**：仅修复 SQL 执行错误，不触发额外探针复查。
+- **策略 `H`（随机抽检）**：在线对适用请求按 `30%` 概率抽检；离线对照使用种子 `42` 无放回抽取。
+- **策略 `I`（风险触发）**：风险打分关注退款明细直接关联、外连接右表过滤、金额 `DISTINCT` 去重与月末边界；在线达到阈值 `0.5` 时触发，离线按风险降序、题号升序分配名额（题数 × `0.3` 向下取整）。
+- **隔离探针机制**：[`probe.py`](src/datapilot_agent/verification/probe.py) 在独立内存库中通过两次合成查询检查**拆分退款、同额无退款订单与下月首日边界**；发现反例后在原生成预算内触发修订（修订后不再追加探针），探针故障则保留业务结果并附加警告，`probe_calls` 与业务 `sql_calls` 独立统计。
 
-离线对照先冻结同一批首轮成功、非空且适用的题目。将题号到风险分的映射传入 `Policy.batch("H", scores)` 或 `Policy.batch("I", scores)`，每组共享一个策略实例，传给 `ChatSession(..., max_attempts=3, policy=policy)`，逐题调用 `session.ask(question, item_id=题号)`。默认 H 用种子 42 无放回抽取，I 按风险降序、题号升序选择。两组名额均为题数乘 0.3 后向下取整。零名额时无法比较。实际完成数与调用量需另行核对。
+[`configs/study.yaml`](configs/study.yaml) 定义了 A~I 九组离线对照实验配置（覆盖基座模型、SFT、GRPO 单轮与多轮自修复及 `F / H / I` 复查策略）：
 
-## 网页对话
+| 组别 | 模型版本 | 最大尝试次数 | 复查策略 | 说明 |
+| :---: | :--- | :---: | :---: | :--- |
+| `A / B / C` | `base` / `sft-v1` / `grpo-v1` | 1 | `none` | 单轮生成基线对比 |
+| `D / E / F` | `base` / `sft-v1` / `grpo-v1` | 3 | `F` | 执行错误反馈自修复对比 |
+| `G` | `grpo-single-v1` | 1 | `none` | 单轮优化模型基线 |
+| `H / I` | `grpo-v1` | 3 | `H` / `I` | 复用 C 组首轮结果，对照随机抽检与风险触发探针复查 |
 
-先按[本机 SQL 模型](#本机-sql-模型)启动推理服务，并在 Agent 仓库的 `.env` 中设置 `LLM_PROVIDER=local`。网页的两种模式都使用本机 SQL 模型。本地查询无需外部密钥。
+> 离线批次对照调用方式：冻结同一批首轮成功、非空且适用的题目后，通过 `Policy.batch("H", scores)` 或 `Policy.batch("I", scores)` 共享策略实例，传入 `ChatSession(..., max_attempts=3, policy=policy)` 并逐题调用 `session.ask(question, item_id=题号)`。
 
-如果还要使用双模型对话，请保留 `LLM_PROVIDER=local`，另外填写 `OPENAI_BASE_URL`、`OPENAI_MODEL` 和 `OPENAI_API_KEY`。主模型接口需要支持 Chat Completions 的 `tools` 和 `tool_calls`。
+### 2. 两月经营对比核对与多月重规划
 
-在另一个终端进入 DataPilot-Agent 根目录，启动[本机服务](scripts/web_chat.py)。
+- **两月对比核对**：对可识别的两月对比问题，`AgentTeam` 先让模型生成候选 SQL，再按固定口径查询参考值（同 SQL 复用请求缓存），由 `MonthlyAction` 以整数分逐项核对月份、列数与数值；一致时采用模型结果，不一致或修复耗尽时采用参考结果，缺失月份不补零。例如演示库中 2025 年 4 月相比 3 月：订单数 `2 → 1`、实付 `150 元 → 70 元`、退款 `15 元 → 0 元`、净销售额 `135 元 → 70 元`（下降 **65 元 / 48.15%**）。
+- **多月分析与重规划**：`PlannerAgent` 支持连续 **1~24 个月**、单次计划最多 **4 项不同指标**的全库统计，校验逐月单行整数输出及“实付 − 退款 = 净销售额”恒等关系。遇到缺月、格式不符、超限或修复失败时，可保留已完成指标并仅对缺失项改写时间范围或拆段重查（每个计划最多重规划 2 次、累计最多委派 8 次子查询）；权限拒绝立即终止，重试后仍缺月则停止汇总而不将缺失值当零。
 
-```powershell
-conda activate datapilot-agent
-python -X utf8 scripts/web_chat.py
-```
+---
 
-打开 [DataPilot 对话页面](http://127.0.0.1:7860)，选择模式并提问。页面实时显示调用步骤，查询完成后可查看 SQL、结果和调用次数。
+## 会话记忆与链路追踪
 
-| 模式 | 示例问题 | 可以核对的结果 |
-| --- | --- | --- |
-| 本地查询 | 2025 年 3 月净销售额是多少，单位分？再追问“那 4 月呢？” | 默认演示库分别为 13,500 分和 7,000 分 |
-| 双模型对话 | 2025 年 4 月相比 3 月净销售额为什么下降？结合订单数和退款分析。 | 两月净销售额相差 65 元，退款减少抵消了部分降幅 |
-| 双模型对话 | 2024 年上半年哪个月净销售额最高、哪个月最低？结合订单数和退款分析。 | 查看多月计划、各指标的执行顺序与汇总结果 |
+### 1. 三层会话记忆与连续追问
 
-**会话与数据范围**　切换模式会开启独立对话，服务端在内存中最多保留 32 个会话。双模型模式调用主模型时，会发送本次问题、最近六轮中可共享的问答和业务规则。历史视图会过滤本地 SQL 问答、拒绝及失败记录，普通查询每次最多回传十行结果。请使用可信接口和演示数据，避免将本机端口暴露到公网。
+[`SessionMemory`](src/datapilot_agent/memory/session_memory.py) 在进程内按三层管理上下文（命令行 `/reset` 或 `session.reset()` 会更换 `conv_id` 并清空三类记忆，同时保留脱敏追踪日志）：
 
-## 会话与追踪
+| 记忆组件 | 作用域 | 写入与释放规则 |
+| :--- | :--- | :--- |
+| [`ConversationMemory`](src/datapilot_agent/memory/conversation_memory.py) | 每会话最近 20 轮完整对话 | 根请求记录问题、回复与状态；重试与内部工具调用不计轮次；失败轮次仅保留通用回复 |
+| [`BusinessMemory`](src/datapilot_agent/memory/business_memory.py) | 每会话 1 份已确认 + 1 份待补充条件 | 记录指标、半开日期区间、比较方式、维度、单位、退款归属与来源；显式输入优先于继承/默认值，每轮复核权限，成功由根请求确认 |
+| [`ExecutionMemory`](src/datapilot_agent/memory/execution_memory.py) | 单次根请求及其子任务 | 记录候选状态、失败集与 SQL 结果缓存（同会话、根请求、快照、权限版本、资源身份与行数上限下，去首尾空白相同 SQL 可复用），根请求结束即释放 |
 
-网页追踪写入 `reports/web-trace.jsonl`。`conv_id` 标识会话，`root_request_id` 标识一次用户提问，`parent_request_id` 对应直接委派方。主模型生成、规划和各 SQL 子任务分别有自己的 `request_id`。同一 SQL 任务的修订沿用编号，用 `candidate_id` 区分候选。主模型、规划和本机 SQL 分别使用 `main-v1`、`planner-v1`、`sql-local-v1` 提示版本。客户端声明与冻结配置冲突时停止。HTTP 返回的模型标识与请求不符也会终止，未返回标识时记录 `model_verified=false`。
+典型连续追问行为（从新会话开始，按箭头依次输入；输入“取消”可放弃待补充条件）：
 
-[会话记忆](src/datapilot_agent/memory/session_memory.py) 在进程内分三层管理。每个用户独享一个 `ChatSession`。命令行 `/reset` 或 Python 的 `session.reset()` 会更换会话编号，同时重置以下三类记忆，保留已经脱敏的追踪记录。
+| 多轮输入序列 | 默认演示库预期行为 |
+| :--- | :--- |
+| `3月净销售额下降多少` → `2025年，和上月比` | 先追问年份与基准；补充后对比 2025-03 与 2025-02，因 2 月无订单明确提示缺失月份而非补零 |
+| `2025年3月净销售额` → `和上月比` → `改成退款金额` → `按百分比展示` | 依次继承月份与比较方式并切换至按下单日归属的退款金额；缺少 2 月数据时不计算百分比 |
 
-| 记忆 | 范围 | 写入和释放规则 |
-| --- | --- | --- |
-| [ConversationMemory](src/datapilot_agent/memory/conversation_memory.py) | 每个会话最近 20 个完整轮次 | 根请求记录一次问题、回复和状态。重试与内部工具调用不增加轮次。失败轮次只保留通用回复。 |
-| [BusinessMemory](src/datapilot_agent/memory/business_memory.py) | 每个会话一份已确认条件、一份待补充条件 | 记录指标、日期半开区间、比较方式、维度、单位、退款归属和字段来源。显式输入优先于继承值和默认值，每轮重新检查授权。查询成功后由根请求确认，失败、超时或拒绝保留上次成功主题。 |
-| [ExecutionMemory](src/datapilot_agent/memory/execution_memory.py) | 一次根请求及其子任务 | 记录候选状态和分类错误。同一会话、根请求、快照、权限版本、资源身份和有效行数上限下，去除首尾空白后相同的 SQL 可复用成功或失败结果。交互入口在根请求退出时释放。 |
+> 相对时间说明：“和上月比”以已确定目标月为准；单独问“上月净销售额”按业务时区（默认 `Asia/Shanghai`）在根请求开始时冻结当天日期，可通过 `ChatSession(client, resource, reference_date=date(2025, 4, 15), timezone="Asia/Shanghai")` 显式注入参考日期。
 
-### 连续追问
+### 2. 离线链路追踪与故障排查
 
-以下两组示例分别从新会话开始。每行按箭头顺序输入问题。
-
-| 输入 | 默认演示库中的预期行为 |
-| --- | --- |
-| 3月净销售额下降多少 → 2025年，和上月比 | 先追问年份和基准，补充后比较 2025 年 3 月与 2 月。2 月没有订单，提示缺少月份，不能把缺失当成零。 |
-| 2025年3月净销售额 → 和上月比 → 改成退款金额 → 按百分比展示 | 沿用月份和比较方式，切换到按下单日归属的退款金额。缺少 2 月数据时不计算百分比。 |
-
-输入“取消”可放弃待补充的问题。完整的新问题可切换主题。双模型模式中，能从已确认条件补全的追问、澄清和取消由本地业务链路处理，主模型调用次数可以为零。多指标规划不把最后一项子查询当作下一轮主题。
-
-“和上月比”以已确定的目标月为准。单独问“上月净销售额”时，按业务时区（默认 `Asia/Shanghai`）在每个根请求开始时确定当天日期，所有子任务沿用该日期。可通过 `ChatSession(client, resource, reference_date=date(2025, 4, 15), timezone="Asia/Shanghai")` 注入参考日期（`from datetime import date`），此时上月为 2025 年 3 月。只提供“3 月”时仍需从上下文确定年份，否则会请求补充。当前实现按自然月处理，退款时间不在演示表中，不能按退款发生月统计。
-
-在仓库根目录运行以下离线回归，使用模拟模型和临时 SQLite 数据库。
-
-```powershell
-conda run -n datapilot-agent python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integration tests.test_memory_isolation tests.test_memory_trace tests.test_conversation_memory tests.test_execution_memory -v
-```
-
-### 执行复用与追踪
-
-连续两次输入同样的问题仍会发起两次独立查询。下表是[底层回放测试](tests/test_demo.py)，它刻意复用请求编号与同一份内存，验证缓存的作用范围。
-
-| 请求顺序 | 会话 | 结果来源           | 累计查询次数 |
-| -------- | ---- | ------------------ | -----------: |
-| 第一次   | a    | 查询 SQLite 并缓存 |            1 |
-| 第二次   | a    | 复用会话 a 的结果  |            1 |
-| 第三次   | b    | 查询 SQLite 并缓存 |            2 |
-
-[追踪器](src/datapilot_agent/tracer/tracer.py) 将离线演示和命令行问答两个入口的记录分别追加到 `reports/demo-trace.jsonl` 和 `reports/chat-trace.jsonl`。按 `trace_id` 分组，用 `parent_span_id` 还原父子关系。每次生成记录 `llm.generate`，缓存命中记作 `sql.cache`，不会再产生 `sql.execute`。日志不写入问题、SQL、查询结果和密钥。
-
-`Tracer(max_pending=1000)` 按已完成 Span 数限制内存留存。空间不足时按完成顺序淘汰最早的整条链路，单条链路超限时整条丢弃。`dropped_traces` 和 `dropped_records` 分别累计因此丢弃的链路和 Span。执行缓存由业务根请求管理，根内委派可以复用缓存，业务根结束时释放。
-
-`export()` 使用已配置的导出器，也可显式传入 JSONL 路径或导出器实例。JSONL 按规范化路径确认原始记录与汇总文件的写入，自定义导出器按实例确认。`flush()` 失败后只重试刷新。自定义导出器若完成外部写入后从 `export()` 抛错，需要按 `trace_id` 等稳定标识保证重复提交的幂等性。确认状态的留存期随待导出的链路结束。`release(target)` 导出并逐条释放该目标已确认的链路，`release()` 只清空已完成链路，即使配置了默认导出器。
-
-运行和离线统计共用资源计数口径。编排和追踪共用异常分类，按超时、权限、探针阶段、结构化错误码及已知异常类型归因。统计保留结构化错误码，异常文本不会成为错误码。
-
-### 离线排查一次请求
-
-在仓库根目录激活 `datapilot-agent` 环境。下面的命令只读取本地日志，无需连接模型和数据库。
+演示、命令行与网页入口分别将脱敏追踪写入 `reports/demo-trace.jsonl`、`reports/chat-trace.jsonl` 与 `reports/web-trace.jsonl`（并在同目录生成 `*-summary.jsonl`）。使用 [`scripts/trace.py`](scripts/trace.py) 可完全离线地排查任意请求（默认合并三个日志并输出 JSON，加 `--format text` 切换终端表格与调用树）：
 
 ```bash
-conda activate datapilot-agent
-python -X utf8 scripts/trace.py list --limit 5
+# 查看最近 5 条链路概览
+python -X utf8 scripts/trace.py list --limit 5 --format text
+
+# 按会话 ID 筛选全部链路
 python -X utf8 scripts/trace.py list --conv-id <conv_id> --limit 10 --format text
-python -X utf8 scripts/trace.py show --last
+
+# 查看最近一条或指定 trace_id 的完整调用树、终态、模型版本与复查报告
 python -X utf8 scripts/trace.py show --last --format text
-python -X utf8 scripts/trace.py show --trace-id <trace_id>
+python -X utf8 scripts/trace.py show --trace-id <trace_id> --format text
+
+# 统计全量耗时（均值 / P50 / P95）、Token、查库与复查指标，以及按根请求分类的错误报告
 python -X utf8 scripts/trace.py stats --format text
 python -X utf8 scripts/trace.py errors --format text
-python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl
+
+# 指定单个或多个日志文件排查
+python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --format text
 ```
 
-默认合并 `reports/` 下的 `chat-trace.jsonl`、`web-trace.jsonl` 和 `demo-trace.jsonl`，默认输出 JSON（适合脚本处理）；加 `--format text` 可切换为适合终端排查的表格、树形调用链与验证报告（支持放在子命令前后）。`list --conv-id <conv_id>` 可筛选同一会话下的所有链路。重复使用 `--file` 可选择多个文件。每条完成的链路在同目录的 `*-summary.jsonl` 中另存一行汇总。命令从原始阶段记录重新计算，按 `(trace_id, span_id)` 去重，跳过坏行、缺根、多根、断链和环。请使用项目生成的脱敏日志，避免在自定义标识中放入个人信息。
+<details>
+<summary><b>点击展开：追踪字段规范、统计口径与 Tracer 留存/导出机制</b></summary>
 
-先从 `list` 复制编号替换 `<trace_id>`，用 `show` 查看终态、模型版本、风险标签和候选修订关系。根耗时 `end_to_end_ms` 包含排队。阶段耗时包含子阶段，`self_ms` 扣除直接子阶段覆盖的时间。按请求统计各类耗时的总量、均值和最近秩 P50、P95，`samples` 给出有效样本数。离线 Mock 的耗时不能代表真实模型服务。
+- **标识与提示版本**：`conv_id` 标识会话、`root_request_id` 标识用户提问、`parent_request_id` 指向直接委派方，`request_id` 区分主模型、规划与各 SQL 子任务，`candidate_id` 区分同一 SQL 任务的修订候选。主模型、规划与本机 SQL 默认分别使用 `main-v1`、`planner-v1`、`sql-local-v1`；HTTP 返回模型标识与请求不符会终止，未返回标识记录 `model_verified=false`。
+- **关键指标口径**：
+  - **耗时**：`end_to_end_ms` 包含排队时间，`self_ms` 扣除直接子阶段时间；离线 Mock 耗时不代表真实服务表现。
+  - **模型与 Token**：主生成、重规划、SQL 生成分别计数；仅输入与输出用量均上报时计入 `usage_reported_calls`，缺报时 `total_tokens` 为 `null`（已知部分见 `known_input_tokens` / `known_output_tokens`）。
+  - **查库与修订**：业务 SQL 按进入资源执行器次数统计（含进入后失败）；探针 SQL 与缓存命中（`sql.cache`）单独计数；`retry_count` 统计第 2 次及后续实际 SQL 生成。
+  - **复查与错误**：策略选中计触发、探针通过或检出反例计完成、`revised_unverified` 标识修订后未复查；`errors` 按根请求归为 `recovered`、`warning` 与 `terminal`，同一错误码沿父子传播只计一条链。
+- **留存与导出**：`Tracer(max_pending=1000)` 按已完成 Span 数限制内存，空间不足按完成顺序淘汰最早整条链路并累计 `dropped_traces` / `dropped_records`。`export()` 支持 JSONL 路径或自定义导出器，`release(target)` 导出并释放已确认链路。日志读取器按 `(trace_id, span_id)` 去重并自动跳过坏行、缺根、多根、断链与环。
 
-| 指标 | 统计口径 |
-|---|---|
-| 模型与 Token | 主生成、重规划、SQL 生成分别计数，每次实际调用只计一次。仅当输入、输出用量都已报告才计入 `usage_reported_calls`。缺报时 `total_tokens` 为 `null`，已知部分见 `known_input_tokens`、`known_output_tokens`。 |
-| 查库与修订 | 业务 SQL 按实际进入资源执行器的次数统计，包含进入后失败的调用。探针 SQL 和缓存命中单列。`retry_count` 统计第 2 次及后续实际 SQL 生成。 |
-| 复查 | 策略选中计一次触发。探针通过或找到反例计一次完成。跳过、不适用和运行错误分别统计。一次复查可以执行多条探针 SQL。`revised_unverified` 表示修订结果未再次复查。 |
-| 错误 | `errors` 按根请求区分已恢复（recovered）、带警告（warning）和终态失败或拒绝（terminal）。同一错误码沿父子节点传播只计一条链。 |
+</details>
 
-旧日志缺少 UTC 时，工具按文件修改时间和行序近似排序，优先展示有时间戳的新记录。旧版探针只记录汇总次数时保留该值，缺失的探针耗时和排队耗时不参加分位数计算。缺失的阶段明细无法还原，损坏的叶记录可能导致少计。
+---
 
 ## 运行测试
 
-在仓库根目录运行生命周期、非 SQL 角色、中间件、资源统计和固定回放专项测试。
+所有自动化回归测试均使用模拟模型与临时 SQLite 数据库，**无需 API 密钥、GPU 或外部模型服务**。请先安装测试依赖 `python -m pip install -e ".[test]"`，然后在仓库根目录运行：
 
 ```bash
-conda run -n datapilot-agent python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
-```
+# 1. 核心框架、生命周期、中间件、资源统计与固定回放专项测试
+python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
 
-只克隆本仓库即可运行下面的离线测试。它们覆盖会话隔离、月份追问、重试预算、分层追踪和两种模型协议。测试模拟模型响应，在临时 SQLite 数据库中执行查询，无需 API 密钥。
+# 2. 三层记忆、追问解析与会话隔离回归测试
+python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integration tests.test_memory_isolation tests.test_memory_trace tests.test_conversation_memory tests.test_execution_memory -v
 
-```bash
-python -m pip install -e ".[test]"
-python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat -v
-python -X utf8 -m unittest tests.test_demo.DemoTest.test_two_sessions -v
-```
+# 3. 命令行、主模型调度、网页服务、追踪与单月复查回归测试
+python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat tests.test_verification -v
 
-完整[测试集](tests/)还会检查异常响应拦截、重试次数和接口契约。请求、响应、错误的 JSON Schema 和固定样例保存在本仓库的 [contracts/v1](contracts/v1/)，无需克隆 DataPilot-RL。这份离线基线来自 DataPilot-RL 提交 `7b2c243`，用于检查 Agent 数据类和 Mock 回放是否符合 v1 约定。线上服务兼容性需另行联调。
-
-```bash
-python -X utf8 -m unittest tests.test_demo -v
+# 4. 运行完整测试集
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-## 资源授权和本地工具
+> **契约基线说明**：请求、响应与错误的 JSON Schema 及固定样例保存在本仓库 [`contracts/v1/`](contracts/v1/)（对齐 `DataPilot-RL` 提交 `7b2c243`），无需额外克隆 `DataPilot-RL` 即可完成离线数据类与 Mock 契约校验；线上真实推理服务兼容性仍需另行联调。
 
-`ChatSession` 在初始化时注册并冻结资源，按用途分配业务库、Schema、独立探针和本地工具。默认演示配置允许 `month_offset`。复用上面的会话即可运行以下示例，无需模型调用或业务查询。
+---
 
-```python
-out = session.invoke_tool("month_offset", {"month": "2025-01", "offset": -1})
-print(out.data.value.month)  # 2024-12
-print(session.last_state.resource_stats["date_tools"].handler_calls)  # 1
-print(session.tracer.summaries[-1]["resources"])
-```
+## 参与贡献与协议
 
-月份格式为 YYYY-MM，偏移为 -1200 到 1200 的整数，结果年份须在 1 到 9999 之间。工具名或参数被拒绝时返回 `denied`，处理函数调用次数为零。自定义工具通过 `ToolResource.register(ToolSpec(...))` 注册可信、快速的本地函数，输入和输出使用标量字段的数据类。冻结后才可调用。同步工具在调用前后核对总预算，无法抢占任意阻塞函数。此入口供应用显式调用，不会扩展 MainAgent 对外发布的工具列表。
+欢迎提交 Issue 反馈问题、提出新特性或直接发起 Pull Request：
 
-显式传入 `ResourcePolicy` 时默认不授权任何工具。例如只开放订单日期和月份偏移可使用以下配置。
+1. 协作开发前请先阅读 [`AGENTS.md`](AGENTS.md)，遵循中文注释规范、权限/脱敏安全边界及 README 同步更新约定。
+2. Fork 本仓库并创建特性分支（`git checkout -b feat/your-feature`）。
+3. 完成修改并确保本地全量离线回归测试通过（`python -X utf8 -m unittest discover -s tests -v`）。
+4. 提交清晰的 Commit 信息并推送到分支，随后发起 Pull Request。
 
-```python
-from datapilot_agent.resource import ResourcePolicy
-
-policy = ResourcePolicy(allowed_columns={"orders": ("day",)},
-                        allowed_tools={"month_offset"}, max_rows=20)
-db = SQLiteResource(Path("data/demo.db"), policy=policy)
-print(db.schema.tables())  # ['orders(day)']
-```
-
-SQL 资源必须接受 `timeout_seconds` 和 `max_rows`。业务库及探针受 2 秒、100 行和请求剩余时间约束。表与函数权限用于预检，字段授权由 SQLite 回调执行。默认保留 v1 提示和契约。客户端及会话显式选用以 `schema-v2` 结尾的提示版本时，SQL 请求的 rules 追加字段类型、单位和关联粒度描述。
-
-追踪汇总的 `resources` 按业务库、探针和工具分别记录。预检拒绝没有驱动调用，授权回调拒绝已有驱动调用，合法空结果计成功，命中缓存只计逻辑请求和命中。旧版 sql_calls 与 probe_calls 仍保留原口径。
+本项目采用 [MIT License](LICENSE) 开源协议。
