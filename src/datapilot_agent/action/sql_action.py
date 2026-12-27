@@ -35,12 +35,12 @@ class SQLAction:
         state, span, clock = self.state, self.span, self.clock
         sql = payload.sql.strip()
         # 同轮工具调用按根请求共享。不同授权、快照或行数上限禁止复用结果。
-        cache = self.execution.results
         max_rows = min(context.max_rows, getattr(self.resource, "max_rows", context.max_rows))
         if self.resource_policy is not None:
             max_rows = min(max_rows, self.resource_policy.max_rows)
         key = self.execution.key(context, self.resource, max_rows, sql)
-        hit = key in cache
+        result = self.execution.lookup(key)
+        hit = result is not None
         stage = "sql.cache" if hit else "sql.execute"
         cm = span(stage, agent="SQLAction", executed=False) if span else nullcontext({})
         with cm as event:
@@ -56,20 +56,13 @@ class SQLAction:
                 cap = min(context.sql_timeout, getattr(self.resource, "timeout_seconds", context.sql_timeout))
                 if self.resource_policy is not None:
                     cap = min(cap, self.resource_policy.timeout_seconds)
-                self.execution.record(context, payload, "running", cache_key=key)
-                try:
-                    with self.execution.running(key), stage_budget(context, cap, clock) as timeout:
-                        event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
-                        if state:
-                            state.sql_executions += 1
-                        result = self._execute(sql, event, timeout_seconds=timeout, max_rows=max_rows)
-                except Exception as exc:
-                    code = "TIMEOUT" if isinstance(exc, TimeoutError) else "SQL_ERROR"
-                    self.execution.record(context, payload, "failed", error_code=code, cache_key=key)
-                    raise
+                with self.execution.run_candidate(key, context, payload), stage_budget(context, cap, clock) as timeout:
+                    event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
+                    if state:
+                        state.sql_executions += 1
+                    result = self._execute(sql, event, timeout_seconds=timeout, max_rows=max_rows)
                 # 超时或超过本次限制的原始结果不能进入共享缓存。
-                cache[key] = result
-            result = cache[key]
+                self.execution.store(key, result)
             self.execution.record(context, payload, result.status.value, error_code=result.error_code,
                                   cache_hit=hit, cache_key=key)
             # 仅向当前请求的页面返回已有结果，不写入追踪日志，也不再次执行。

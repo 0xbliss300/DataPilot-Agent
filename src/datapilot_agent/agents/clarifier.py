@@ -1,6 +1,7 @@
 """读取本会话的不可变业务快照，状态写入由根请求编排层负责。"""
 from ..action.payloads import ClarifyInput
 from ..core.sql_precheck import is_denied_question
+from ..memory.base import BusinessReader
 
 
 class ClarifierAgent:
@@ -22,12 +23,13 @@ class ClarifierAgent:
                     merge[kind + "_fields"] = [s.field for s in state.sources if s.kind == kind]
 
     @staticmethod
-    def resolve(execute, action, memory, conv_id, question, *, turn=0, reference_date=None,
+    def resolve(execute, action, memory: BusinessReader, conv_id, question, *, turn=0, reference_date=None,
                 timezone="Asia/Shanghai", allowed_columns=None, permission_version="orders-refunds-v1"):
         """按会话读取条件，交给澄清动作复核本轮权限并返回候选决策。"""
+        snapshot = memory.snapshot(conv_id)
         return execute(action, ClarifyInput(
-            question, confirmed_topic=memory.topics.get(conv_id),
-            confirmed=memory.business.get_confirmed(conv_id), pending=memory.business.get_pending(conv_id),
+            question, confirmed_topic=snapshot.topic,
+            confirmed=snapshot.confirmed, pending=snapshot.pending,
             turn=turn, reference_date=reference_date, timezone=timezone,
             allowed_columns=allowed_columns, permission_version=permission_version,
         ))

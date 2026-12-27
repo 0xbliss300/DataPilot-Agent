@@ -230,7 +230,7 @@ class AgentTeam:
                 outcome, scope.output = scope.output, None
             if outcome is None:
                 outcome = ClarifierAgent.resolve(
-                    self._run_action, self.actions.clarify, self.agent.memory, ctx.conv_id, request.question,
+                    self._run_action, self.actions.clarify, self.agent.memory.business, ctx.conv_id, request.question,
                     turn=turn, reference_date=ctx.reference_date, timezone=ctx.timezone,
                     allowed_columns=columns,
                     permission_version=ctx.permission_version,
@@ -249,24 +249,18 @@ class AgentTeam:
         if plan and plan.pending:
             with self.span("memory.pending", turn=turn, missing_fields=plan.pending.missing_fields):
                 self._check_budget()
-                memory.business.save_pending(ctx.conv_id, plan.pending)
+                memory.save_pending(ctx, plan.pending)
         elif plan and (plan.intent == "cancel" or (plan.cancel_pending and self.state.stop_reason != "SUCCESS")):
             with self.span("memory.cancel", turn=turn):
                 self._check_budget()
-                memory.business.cancel_pending(ctx.conv_id)
+                memory.cancel_pending(ctx)
         elif self.state.stop_reason == "SUCCESS":
             preserve_topic = plan.state is None and self.actions.schema.columns == SchemaResource.columns
             with self.span("memory.commit", turn=turn):
                 # 结构化状态优先。旧单月模板仅在授权版本匹配且模板所需字段均可见时复用。
                 self._check_budget()
-                memory.topics.pop(ctx.conv_id, None)
-                if plan.state is None:
-                    memory.business.clear(ctx.conv_id)
-                    if preserve_topic:
-                        memory.confirm(ctx.conv_id, plan.resolved_question,
-                                       permission_version=ctx.permission_version)
-                else:
-                    memory.business.commit(ctx.conv_id, plan.state)
+                memory.commit_business(ctx, plan.state,
+                                       fallback_question=plan.resolved_question if preserve_topic else "")
         memory.conversation.append(ctx.conv_id, request.question, reply.content,
                                    self.state.stop_reason, local=True, request_id=ctx.request_id)
         return reply

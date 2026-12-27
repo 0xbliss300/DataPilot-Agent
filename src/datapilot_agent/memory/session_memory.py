@@ -1,30 +1,25 @@
 """聚合三类记忆，保留单月模板和旧版读取接口。"""
+from __future__ import annotations
+
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
 import logging
 import re
 import sys
+from typing import TYPE_CHECKING
 
-from .business_memory import BusinessMemory
+from .base import MONTH, BusinessReader, BusinessStore, MonthTopic
+from .business_memory import BusinessMemory, BusinessView
 from .conversation_memory import ConversationMemory
 from .execution_memory import ExecutionMemory
+from .types import BusinessState, PendingClarification
+
+if TYPE_CHECKING:
+    from ..core.context import AgentContext
 
 
 _LOG = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class MonthTopic:
-    year: str
-    template: str
-    permission_version: str = "orders-refunds-v1"
-
-    def resolve(self, month):
-        """只替换明确的年月，保留原问题的指标、单位和附加条件。"""
-        return MONTH.sub(f"{self.year}年{month}月", self.template, count=1)
-
-
-MONTH = re.compile(r"(?<!\d)(\d{4})\s*年\s*(0?[1-9]|1[0-2])\s*月")
 FOLLOWUP = re.compile(r"(?:那|那么|换成)?\s*(0?[1-9]|1[0-2])\s*月\s*(?:呢|怎么样)?[？?。]?")
 METRIC = re.compile(r"销售额|订单|退款|实付|净额|金额|营收")
 
@@ -40,26 +35,60 @@ def resolve_question(topic: MonthTopic | None, question: str) -> str | None:
 class AgentMemory:
     def __init__(self):
         self.conversation = ConversationMemory()
-        self.business = BusinessMemory()
+        self._business: BusinessStore = BusinessMemory()
+        self._business_view: BusinessReader = BusinessView(self._business)
         self.execution = ExecutionMemory()
         self._execution_scopes = {}
-        self.topics = {}
 
     history = property(lambda self: self.conversation.history)
     results = property(lambda self: self.execution.results)
-    pending_comparison = property(lambda self: self.business.has_pending)
+    pending_comparison = property(lambda self: self._business.has_pending)
+
+    @property
+    def business(self) -> BusinessReader:
+        """返回澄清和兼容读取所用的业务接口。"""
+        return self._business_view
+
+    @property
+    def topics(self):
+        """旧接口查询已确认的复杂单月模板。"""
+        return self._business.topics
 
     def resolve(self, conv_id, question):
         """仅处理单月简短追问。缺少前文时返回 None，避免跨会话猜测。"""
-        return resolve_question(self.topics.get(conv_id), question)
+        return resolve_question(self.business.snapshot(conv_id).topic, question)
 
-    def confirm(self, conv_id, question, *, permission_version="orders-refunds-v1"):
-        """只继承成功查询中唯一明确的年月。多月对比和单日问题不套用。"""
-        self.topics.pop(conv_id, None)
-        match = MONTH.search(question)
-        if (match and METRIC.search(question) and len(re.findall(r"\d+\s*月", question)) == 1
-                and not re.match(r"\s*\d", question[match.end():])):
-            self.topics[conv_id] = MonthTopic(match[1], question, permission_version)
+    def commit_business(self, context: AgentContext, state: BusinessState | None, *,
+                        fallback_question: str = "") -> None:
+        """根请求成功后替换快照，单月原文可保留复杂条件。权限版本不匹配时抛 ValueError。"""
+        if context.parent_request_id is not None:
+            return
+        if state is not None:
+            self._check_business_permission(context, state)
+        confirmation: BusinessState | MonthTopic | None = state
+        if state is None and fallback_question:
+            match = MONTH.search(fallback_question)
+            if (match and METRIC.search(fallback_question)
+                    and len(re.findall(r"\d+\s*月", fallback_question)) == 1
+                    and not re.match(r"\s*\d", fallback_question[match.end():])):
+                confirmation = MonthTopic(match[1], fallback_question, context.permission_version)
+        self._business.commit(context.conv_id, confirmation)
+
+    def save_pending(self, context: AgentContext, pending: PendingClarification) -> None:
+        """记录根请求的待补条件。权限版本不匹配时抛 ValueError。"""
+        if context.parent_request_id is None:
+            self._check_business_permission(context, pending.state)
+            self._business.save_pending(context.conv_id, pending)
+
+    def cancel_pending(self, context: AgentContext) -> None:
+        """取消根请求的待补充条件，保留上次确认结果。"""
+        if context.parent_request_id is None:
+            self._business.cancel_pending(context.conv_id)
+
+    @staticmethod
+    def _check_business_permission(context: AgentContext, state: BusinessState) -> None:
+        if state.permission_version and state.permission_version != context.permission_version:
+            raise ValueError("业务条件的授权版本与请求不匹配")
 
     @contextmanager
     def execution_scope(self, context, *, release_span=nullcontext):
@@ -80,9 +109,9 @@ class AgentMemory:
         caches = self._execution_scopes.get((context.conv_id, context.root_request_id))
         if caches is None:
             return None
-        if execution is self.execution:
-            return execution
-        return caches.setdefault(id(execution.results), execution)
+        if execution.store_identity == self.execution.store_identity:
+            return self.execution
+        return caches.setdefault(execution.store_identity, execution)
 
     def release(self, context, *, standalone=False, extra=(), release_span=nullcontext):
         """请求完成即释放执行缓存，保留会话主题和有限历史。"""
@@ -95,13 +124,15 @@ class AgentMemory:
         # 追踪可以记录清理异常，但清理结果由业务代码决定。
         cleanup_error = (None, None, None)
         try:
-            self.execution.release(context, standalone=standalone)
-            for execution in extra:
-                if execution is not self.execution:
+            for execution in (self.execution, *(item for item in extra if item is not self.execution)):
+                try:
                     execution.release(context, standalone=standalone)
-        except BaseException:
-            cleanup_error = sys.exc_info()
-            raise
+                except BaseException:
+                    # 首个清理异常交还调用方，其余缓存仍完成释放。
+                    if cleanup_error[1] is None:
+                        cleanup_error = sys.exc_info()
+            if cleanup_error[1] is not None:
+                raise cleanup_error[1].with_traceback(cleanup_error[2])
         finally:
             try:
                 stack.__exit__(*cleanup_error)

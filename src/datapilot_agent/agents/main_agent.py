@@ -1,16 +1,19 @@
 """通用对话与多步工具调度。每个网页会话独享一个 MainAgent。"""
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 import json
 import re
 from time import monotonic, perf_counter
 
 from ..action.clarify_action import clarify_spec
-from ..action.executor import ActionExecutor
+from ..action.executor import ActionExecutor, ActionSpec
+from ..action.payloads import RenderInput
+from ..action.render_action import RenderAction
+from ..action.results import RenderResult
 from ..action.sales_actions import MonthlyPlanAction, SalesQueryAction, execute_sales_tool
 from ..core.agent import Agent
-from ..core.errors import AgentError
+from ..core.errors import AgentError, ContractViolationError
 from ..core.middleware import (
     BudgetGuardMiddleware,
     MiddlewarePipeline,
@@ -18,9 +21,14 @@ from ..core.middleware import (
 )
 from ..core.config import ModelConfig
 from .clarifier import ClarifierAgent
-from .planner import PlannerAgent, complete
+from .planner import FIELDS, PlannerAgent, complete
+from ..memory.evidence import (
+    Scope, clarification_reply, explicit_data_request, matching_scopes, scope_from,
+)
+from ..memory.types import BusinessState
 from ..resource.errors import QueryDenied
 from ..resource.schema import SchemaResource
+from ..resource.types import QueryResult
 
 SYSTEM = """你是 DataPilot 的 MainAgent，用用户使用的语言自然回答，可以闲聊、解释概念。
 查数必须调用工具。半年、季度、全年或多月经营分析、最高最低月份必须调用 plan_monthly。
@@ -34,10 +42,20 @@ SYSTEM = """你是 DataPilot 的 MainAgent，用用户使用的语言自然回�
 """ + "\n".join(SchemaResource.rules)
 
 
+@dataclass(frozen=True)
+class SalesEvidence:
+    """同轮子任务内部记录。只有单字段查询结果用于重渲染。"""
+
+    scope: Scope
+    business: BusinessState | None = None
+    scalar: QueryResult | None = None
+
+
 class SalesTool(Agent):
     """单轮内复用 SQL 结果，返回网页所需明细，外部 API 只接收有限结果。"""
 
-    def __init__(self, session, emit, *, deadline=None, parent=None, model=None, cache=None, clock=None, budget=None):
+    def __init__(self, session, emit, *, deadline=None, parent=None, model=None, cache=None, clock=None, budget=None,
+                 evidence=None):
         self.session = session
         self.emit = emit
         self.deadline = deadline
@@ -45,6 +63,7 @@ class SalesTool(Agent):
         self.parent = parent
         self.model = model or session.model
         self.cache = cache
+        self.evidence = evidence
         self.warning = self.revised_unverified = False
         self.clock = clock or session.clock
 
@@ -53,6 +72,7 @@ class SalesTool(Agent):
         attempts = []
         table = None
         candidate_rows = None
+        scalar = None
         tool_name = "compare_months" if question.endswith("订单退款净销售额汇总") else "query_sales"
         parent = parent_context or self.parent
         clock = clock or self.clock
@@ -73,10 +93,11 @@ class SalesTool(Agent):
             self.emit(name, detail)
 
         def observe(sql, output, cached):
-            nonlocal table, candidate_rows
+            nonlocal table, candidate_rows, scalar
             attempts.append(dict(sql=sql, cached=cached, status=output.status, error=output.message,
                                  verification=verifying))
             if output.status == "success":
+                scalar = output.data if len(output.data.columns) == 1 and len(output.data.rows) <= 1 else None
                 table = dict(columns=output.data.columns,
                              rows=[[None if v is None else str(v) for v in row] for row in output.data.rows])
                 if not verifying:
@@ -141,6 +162,9 @@ class SalesTool(Agent):
             )
         if state and state.monthly_source == "model" and table:
             table["rows"] = sorted(candidate_rows)
+        if reason == "SUCCESS" and self.evidence is not None:
+            business = state.business_state
+            self.evidence.append(SalesEvidence(scope_from(question, context, business), business, scalar))
         return dict(
             question=question,
             reply=reply,
@@ -209,7 +233,7 @@ class MainAgent(Agent):
         executor.register_spec(spec)
         return ClarifierAgent.resolve(
             partial(executor.execute, context, stage="memory.resolve"),
-            spec.action, self.session.memory, context.conv_id, question,
+            spec.action, self.session.memory.business, context.conv_id, question,
             turn=turn, reference_date=context.reference_date, timezone=context.timezone,
             allowed_columns=self.session.schema.allowed_columns(), permission_version=context.permission_version,
         )
@@ -316,7 +340,9 @@ class MainAgent(Agent):
                 "只能通过 query_sales 查询以下授权范围，信息不足请澄清。\n" + schema.to_prompt())
             messages = [dict(role="system", content=system), *self.history,
                         dict(role="user", content=question)]
-            tool = SalesTool(self.session, emit, parent=context, model=sql_model, clock=self.clock)
+            evidence = []
+            tool = SalesTool(self.session, emit, parent=context, model=sql_model, clock=self.clock, evidence=evidence)
+            root_state = resolved.state if resolved else None
             results = []
             count = 0
             replans = 0
@@ -330,10 +356,14 @@ class MainAgent(Agent):
             tool_executor = ActionExecutor(pipeline)
             query_action = SalesQueryAction(query_sales, results, budget_guard.check_budget)
             compare_action = SalesQueryAction(query_sales, results, budget_guard.check_budget, compare_months=True)
+            render_action = RenderAction()
             tool_executor.register(query_action, str, dict)
             tool_executor.register(compare_action, str, dict)
+            tool_executor.register_spec(ActionSpec(render_action, RenderInput, RenderResult))
 
             try:
+                required = scope_from(question, context, root_state)
+                needs_data = explicit_data_request(question, required)
                 while True:
                     emit("MainAgent", "理解问题，选择是否调用工具" if not results else "根据工具结果继续分析")
                     budget_guard.ensure_tool_capacity()
@@ -374,6 +404,12 @@ class MainAgent(Agent):
                             if output.status != "success":
                                 raise RuntimeError(output.message or "月度计划未完成")
                             reply = output.data
+                            # 规划器已核对每项指标的完整月序列，包含重规划后的结果。
+                            params = calls[0][1]
+                            endpoints = tuple(tuple(map(int, m.split("-"))) for m in
+                                              dict.fromkeys((params["start"], params["end"])))
+                            metrics = frozenset(FIELDS[key][0] for key in params["steps"])
+                            evidence.append(SalesEvidence(Scope(metrics, endpoints, ("月份",))))
                             completed = True
                         finally:
                             tool.warning |= plan_tool.warning
@@ -399,6 +435,12 @@ class MainAgent(Agent):
                         reply = message["content"]
                         if re.search(r"query_sales|<\s*/?(?:function|tool|argument)|[\"'](?:tool_calls|row_count|rows)[\"']\s*:", reply, re.I):
                             raise RuntimeError("检测到未经执行的工具输出，已拦截。请以实际查询表格为准。")
+                        if needs_data and not evidence:
+                            if clarification_reply(reply):
+                                stop_reason = "CLARIFY"
+                                emit("MainAgent", "需要补充查询条件")
+                                break
+                            raise ContractViolationError("INVALID_RESPONSE", "本轮未取得查询结果，无法回答这个查数问题。")
                         completed = True
                         emit("MainAgent", "回答完成")
                         break
@@ -416,20 +458,32 @@ class MainAgent(Agent):
                         messages.append(dict(role="tool", tool_call_id=cid, content=tool.observation(output.data)))
                 budget_guard.check_budget(context)
                 if completed and results:
-                    # 单条工具可补全根任务。多步规划没有唯一指标时，不继承末尾子查询。
-                    state = resolved.state if resolved else None
-                    if state is None and len(results) == 1 and not planned:
-                        state = self.session.last_state.business_state
+                    if (root_state is not None or needs_data or required.months or required.dimensions) and not (
+                            matching_scopes(required, [item.scope for item in evidence])):
+                        raise ContractViolationError("METRIC_MISMATCH", "实际查询与请求的业务条件不匹配，请重新查询。")
+                    # 多步结果仅在已匹配根快照时确认，单步可补全未结构化的根问题。
+                    state = root_state
+                    if state is None and len(results) == len(evidence) == 1 and not planned:
+                        state = evidence[0].business
+                    if needs_data and state and state.target and not (state.baseline or state.dimensions):
+                        matched = [item for item in evidence if required.matches(item.scope) and
+                                   state.metric in item.scope.metrics]
+                        if len(matched) == 1 and matched[0].scalar is not None:
+                            # 使用已取得的值和根请求单位，避免模型摘要改写唯一确定的结果。
+                            rendered = tool_executor.execute(
+                                context, render_action, RenderInput(
+                                    matched[0].scalar, metric=state.metric, display_unit=state.display_unit,
+                                ), stage="main.render",
+                            )
+                            if rendered.status != "success":
+                                raise ContractViolationError(rendered.error_code, rendered.message)
+                            reply = rendered.data.content
                     with self.session.tracer.span(context.request_id, "memory.commit",
                                                   **context.trace_fields(), turn=turn):
                         budget_guard.check_budget(context)
-                        memory.topics.pop(context.conv_id, None)
-                        if state is None or planned:
-                            memory.business.clear(context.conv_id)
-                        else:
-                            memory.business.commit(context.conv_id, state)
+                        memory.commit_business(context, state)
                 elif completed and resolved and resolved.cancel_pending:
-                    memory.business.cancel_pending(context.conv_id)
+                    memory.cancel_pending(context)
             except (AgentError, RuntimeError, TimeoutError, ValueError) as exc:
                 completed = False
                 reply = str(exc)

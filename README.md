@@ -48,7 +48,7 @@
 - **受限只读执行与细粒度授权**：会话从 SQL 资源的 `ResourcePolicy` 派生模型可见字段、合成探针和本地工具授权。默认的 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 通过预检和 SQLite 授权回调限制单条只读查询，默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
 - **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
 - **可控 SQL 自修复与风险探针复查**：按预算限制 SQL 生成与修复次数，重复 SQL 触发同一错误即熔断；提供 `F / H / I` 三种复查策略，针对单月净销售额可通过隔离内存[探针](src/datapilot_agent/verification/probe.py)检测拆分退款、同额无退款订单与月末边界等高风险陷阱，发现反例即触发修订。
-- **三层会话记忆与自然追问**：在进程内按会话严格隔离 `ConversationMemory`（对话轮次）、`BusinessMemory`（已确认与待补充业务条件）和 `ExecutionMemory`（单次根请求执行缓存与失败集），自然承接月份、指标与比较方式追问。
+- **三层会话记忆与自然追问**：按会话隔离对话轮次与业务条件，按根请求管理 SQL 结果和失败集。澄清读取已确认条件，主模型依据本轮成功委派核对用户指定的业务范围，根请求成功后统一确认。
 - **统一中间件守卫与全链路预算**：通过 [`MiddlewarePipeline`](src/datapilot_agent/core/middleware.py) 与 [`sql_guards`](src/datapilot_agent/core/sql_guards.py) 统一处理动作权限、工具/SQL 预算、循环熔断、模型契约校验与端到端单调时钟截止时间，并绑定数据快照与授权版本。
 - **脱敏全链路追踪与离线诊断**：内置 [`Tracer`](src/datapilot_agent/tracer/tracer.py) 自动将脱敏 Span 与链路汇总写入 JSONL（不落盘原始问题、SQL、查询结果与密钥），配套 [`scripts/trace.py`](scripts/trace.py) 离线命令行工具，支持调用树还原、耗时分位数统计与错误归因排查。
 
@@ -77,9 +77,9 @@
 
 | 阶段 | 核心组件 | 处理方式 |
 | :--- | :--- | :--- |
-| **明确问题** | [`ClarifyAction`](src/datapilot_agent/action/clarify_action.py) | 按规则识别越权请求、缺失数据与待补充比较条件；按会话已确认主题补全简短追问 |
+| **明确问题** | [`ClarifyAction`](src/datapilot_agent/action/clarify_action.py) | 读取会话业务快照，识别越权请求与缺失条件，按已确认条件补全简短追问 |
 | **生成 SQL** | [`SQLAnalystAgent`](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权 Schema 与业务口径提交模型；中间件校验请求编号、模型版本与终态，拦截空 SQL 与截断响应 |
-| **执行查询** | [`SQLAction`](src/datapilot_agent/action/sql_action.py) | 先查当前根请求执行缓存，再向授权的 SQL 资源传入生效超时和行数上限 |
+| **执行查询** | [`SQLAction`](src/datapilot_agent/action/sql_action.py) | 由 `ExecutionMemory` 按资源身份查询缓存。未命中时调用授权 SQL 资源并传入生效的超时和行数上限 |
 | **单月复查** | [`VerifyAction`](src/datapilot_agent/action/verify_action.py) | 按复查策略筛选高风险单月净销售额候选，在同一授权上限内使用隔离内存合成数据探针，反例可触发修订 |
 | **两月核对** | [`MonthlyAction`](src/datapilot_agent/action/monthly_action.py) | 比对模型候选与固定参考口径，以整数分核对月份、列数与变化幅度，不一致或耗尽修复预算时回退参考结果 |
 | **返回结果** | [`RenderAction`](src/datapilot_agent/action/render_action.py) | 统一输出 Markdown 表格、对比摘要与探针警告，合法空结果正常返回 |
@@ -181,7 +181,7 @@ print(session.tracer.summaries[-1]["resources"])
 
 ```text
 DataPilot-Agent/
-├── AGENTS.md                       # AI 协作与仓库开发规范（测试、安全边界与同步约定）
+├── AGENTS.md                       # 本地开发约定（Git 忽略）
 ├── LICENSE                         # MIT 开源协议
 ├── README.md                       # 项目说明文档（当前文件）
 ├── pyproject.toml                  # Python 包元数据与依赖声明（Python >= 3.11）
@@ -201,7 +201,13 @@ DataPilot-Agent/
 │   │   ├── registry.py            # 资源注册与冻结
 │   │   ├── pack.py                # 角色资源访问与子包授权
 │   │   └── session.py             # 会话资源、授权 Schema 与执行上限装配
-│   ├── memory/                     # SessionMemory、ConversationMemory、BusinessMemory、ExecutionMemory 与追问解析
+│   ├── memory/                     # AgentMemory 聚合、追问解析与三层会话记忆
+│   │   ├── base.py                # 业务快照与读写协议
+│   │   ├── business_memory.py     # 会话确认和待补充条件
+│   │   ├── conversation_memory.py # 对话轮次与可共享历史
+│   │   ├── evidence.py            # 本轮委派证据与根问题业务范围核对
+│   │   ├── execution_memory.py    # 根请求 SQL 结果、候选状态与失败集
+│   │   └── session_memory.py      # 三层记忆聚合与根请求释放
 │   ├── verification/               # 单月净销售额风险打分（risk）、策略筛选（policy）与内存探针（probe）
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
@@ -256,7 +262,9 @@ python -m pip install -e ".[test]"
 ```bash
 # Linux / macOS
 cp .env.example .env
+```
 
+```powershell
 # Windows PowerShell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
@@ -292,7 +300,7 @@ LOCAL_MODEL=sft-v3-e2
 | 每个 SQL 子任务生成次数上限 | 2 | `DATAPILOT_MAX_ATTEMPTS` |
 | 复查策略 / 风险阈值 / 复查比例 | `F` / `0.5` / `0.3` | `DATAPILOT_STRATEGY`、`DATAPILOT_RISK_THRESHOLD`、`DATAPILOT_PROBE_BUDGET_RATIO` |
 
-> 示例：`python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "查询订单数"` 会将本轮主模型、重规划、SQL 修订、核对与探针共享的总预算设为 30 秒。网页端从等待模型队列开始计时，逾期返回结果会被框架丢弃并停止后续任务。
+命令 `python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "查询订单数"` 将本轮 SQL 问答与修订的总时间预算设为 30 秒，核对与探针在适用时共用这份预算。网页端从等待模型队列开始计时，逾期返回结果会被框架丢弃并停止后续任务。
 
 </details>
 
@@ -445,13 +453,19 @@ print(session.ask("那 4 月呢？"))
 
 ### 1. 三层会话记忆与连续追问
 
-[`SessionMemory`](src/datapilot_agent/memory/session_memory.py) 在进程内按三层管理上下文（命令行 `/reset` 或 `session.reset()` 会更换 `conv_id` 并清空三类记忆，同时保留脱敏追踪日志）：
+[`AgentMemory`](src/datapilot_agent/memory/session_memory.py) 在进程内按三层管理上下文。命令行 `/reset` 或 `session.reset()` 会更换 `conv_id`、清空三类记忆并保留脱敏追踪。
 
 | 记忆组件 | 作用域 | 写入与释放规则 |
 | :--- | :--- | :--- |
 | [`ConversationMemory`](src/datapilot_agent/memory/conversation_memory.py) | 每会话最近 20 轮完整对话 | 根请求记录问题、回复与状态；重试与内部工具调用不计轮次；失败轮次仅保留通用回复 |
-| [`BusinessMemory`](src/datapilot_agent/memory/business_memory.py) | 每会话 1 份已确认 + 1 份待补充条件 | 记录指标、半开日期区间、比较方式、维度、单位、退款归属与来源；显式输入优先于继承/默认值，每轮复核权限，成功由根请求确认 |
-| [`ExecutionMemory`](src/datapilot_agent/memory/execution_memory.py) | 单次根请求及其子任务 | 记录候选状态、失败集与 SQL 结果缓存（同会话、根请求、快照、权限版本、资源身份与行数上限下，去首尾空白相同 SQL 可复用），根请求结束即释放 |
+| [`BusinessMemory`](src/datapilot_agent/memory/business_memory.py) | 每会话最多 1 份已确认条件与 1 份待补充条件 | 已确认条件为结构化业务状态或受权限约束的复杂单月模板。澄清仅通过 `BusinessReader` 读取，根请求通过 `BusinessStore` 提交。显式输入优先于继承及默认值，每轮复核权限 |
+| [`ExecutionMemory`](src/datapilot_agent/memory/execution_memory.py) | 单次根请求及其子任务 | 同会话、根请求、快照、权限版本、资源身份和行数上限下，去首尾空白后的相同 SQL 可复用执行结果。失败集按子任务隔离，根请求退出时统一清理 |
+
+主模型将本轮成功查询和规划结果的业务范围与根问题核对，检查能识别的指标、月份、比较条件与分组粒度。可识别的查数请求需要本轮查询结果支持。委派结果与根问题不匹配时，保留先前确认的业务条件。概念解释可直接回答。范围核对以澄清状态、词表和规划参数为依据，SQL 语义仍由执行和业务核对流程检查，复杂自然语言可能超出规则覆盖范围。
+
+结构化单月单指标查询有唯一匹配的单列标量结果时，程序按实际返回值和根请求单位渲染答复，并将该答复记入主模型历史。比如 3 月订单数查得 2 单，主模型摘要写成 999 单时，用户和后续对话仍只接收实际的 2 单。多项匹配和复杂分析仍依赖各自的业务核对，主模型摘要暂无逐数核验。
+
+使用 SDK 装配自定义根请求时，通过 `AgentMemory.commit_business(context, state, fallback_question=...)` 提交确认条件，通过 `save_pending(context, pending)` 与 `cancel_pending(context)` 更新待补充条件。旧 `memory.confirm()` 已移除，`memory.business` 和 `memory.topics` 提供只读访问。
 
 典型连续追问行为（从新会话开始，按箭头依次输入；输入“取消”可放弃待补充条件）：
 
@@ -463,6 +477,13 @@ print(session.ask("那 4 月呢？"))
 > 相对时间说明：“和上月比”以已确定目标月为准；单独问“上月净销售额”按业务时区（默认 `Asia/Shanghai`）在根请求开始时冻结当天日期，可通过 `ChatSession(client, resource, reference_date=date(2025, 4, 15), timezone="Asia/Shanghai")` 显式注入参考日期。
 
 替换 `session.resource` 后，会话使用新的会话编号、数据快照和授权标签，重新开始累计对话与业务上下文。已完成的脱敏追踪仍可按原会话编号排查。
+
+<details>
+<summary><b>点击展开：自定义资源缓存标识与请求释放</b></summary>
+
+默认按资源实例隔离执行结果。可信包装器在访问同一数据和授权边界时，可为 `cache_identity` 指定相等的可哈希值或同一个不可哈希对象。缺少标识或标识为 `None` 时沿用实例隔离。根请求结束时会尝试释放所有登记的执行缓存，首个清理异常由调用方接收。
+
+</details>
 
 ### 2. 离线链路追踪与故障排查
 
@@ -511,7 +532,7 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
 
 # 2. 三层记忆、追问解析与会话隔离回归测试
-python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integration tests.test_memory_isolation tests.test_memory_trace tests.test_conversation_memory tests.test_execution_memory -v
+python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integration tests.test_memory_isolation tests.test_memory_trace tests.test_conversation_memory tests.test_execution_memory tests.test_memory_business_boundary tests.test_memory_evidence tests.test_memory_cache_boundary -v
 
 # 3. 命令行、主模型调度、网页服务、追踪与单月复查回归测试
 python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat tests.test_verification -v
@@ -531,7 +552,7 @@ python -X utf8 -m unittest discover -s tests -v
 
 欢迎提交 Issue 反馈问题、提出新特性或直接发起 Pull Request：
 
-1. 协作开发前请先阅读 [`AGENTS.md`](AGENTS.md)，遵循中文注释规范、权限/脱敏安全边界及 README 同步更新约定。
+1. 如有本地 `AGENTS.md`，先阅读其中的开发与文档同步约定。
 2. Fork 本仓库并创建特性分支（`git checkout -b feat/your-feature`）。
 3. 完成修改并确保本地全量离线回归测试通过（`python -X utf8 -m unittest discover -s tests -v`）。
 4. 提交清晰的 Commit 信息并推送到分支，随后发起 Pull Request。
