@@ -25,12 +25,12 @@ from ..action.monthly_action import monthly_prompt, reference_sql
 from ..action.payloads import MonthlyInput, RenderInput, SQLInput, VerifyInput
 from ..action.results import ClarifyResult, QueryResult, ReviewDecision
 from ..resource.schema import SchemaResource
-from ..resource.stats import ResourceStats
+from ..resource.stats import BUSINESS_DB, ResourceStats
 from ..resource.probe import ProbeResource
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
 from ..memory.session_memory import AgentMemory
-from ..resource.base import QueryDenied
+from ..resource.base import QueryDenied, validate_request_schema
 from ..verification.policy import Policy
 
 
@@ -161,7 +161,7 @@ class AgentTeam:
 
         def on_denied(exc):
             # 权限预检拒绝也需通知页面，不进入底层资源或缓存。
-            stats = self.state.resource_stats.setdefault("business_db", ResourceStats())
+            stats = self.state.resource_stats.setdefault(BUSINESS_DB, ResourceStats())
             self.sql_precheck_denied += 1
             stats.requests += 1
             stats.precheck_denied += 1
@@ -221,7 +221,7 @@ class AgentTeam:
     def _resolve(self, request, turn):
         """解析时仅传入授权元数据。追踪保留字段名，不记录其值或模型输入。"""
         ctx = self.context
-        schema = getattr(self.agent.action.resource, "schema", None)
+        columns = self.actions.schema.allowed_columns()
         with self.span("memory.resolve", turn=turn) as event:
             outcome = None
             scope = _clarification_scope.get()
@@ -232,7 +232,7 @@ class AgentTeam:
                 outcome = ClarifierAgent.resolve(
                     self._run_action, self.actions.clarify, self.agent.memory, ctx.conv_id, request.question,
                     turn=turn, reference_date=ctx.reference_date, timezone=ctx.timezone,
-                    allowed_columns=schema.allowed_columns() if schema else None,
+                    allowed_columns=columns,
                     permission_version=ctx.permission_version,
                 )
             self._expect_action(outcome, ActionStatus.SUCCESS, ActionStatus.DENIED,
@@ -255,8 +255,7 @@ class AgentTeam:
                 self._check_budget()
                 memory.business.cancel_pending(ctx.conv_id)
         elif self.state.stop_reason == "SUCCESS":
-            schema = getattr(self.agent.action.resource, "schema", None)
-            preserve_topic = plan.state is None and schema and schema.allowed_columns() == SchemaResource.columns
+            preserve_topic = plan.state is None and self.actions.schema.columns == SchemaResource.columns
             with self.span("memory.commit", turn=turn):
                 # 结构化状态优先。旧单月模板仅在授权版本匹配且模板所需字段均可见时复用。
                 self._check_budget()
@@ -297,6 +296,7 @@ class AgentTeam:
                 self._check_bindings()
                 if request.attempt != 1 or not request.question.strip():
                     raise ValueError("请输入有效的首轮问题")
+                validate_request_schema(request, self.actions.schema, ctx.prompt_version)
                 self.state.stage = "RESOLVE"
                 with self.span("resolve", agent="ClarifierAgent") as resolution:
                     outcome = self._resolve(request, turn)

@@ -6,8 +6,8 @@ from contextlib import nullcontext
 from ..core.middleware import stage_budget
 
 from ..resource.schema import SchemaResource
-from ..resource.probe import ProbeResource, Snapshot
-from ..resource.stats import operation
+from ..resource.probe import Snapshot
+from ..resource.stats import PROBE_DB, operation
 
 
 def applicable_month(request, result):
@@ -34,6 +34,8 @@ def applicability(request, result):
 
 def check(sql, start, state, *, span=None, context=None, clock=None, resource=None):
     """执行两个快照，返回反例代码。合成金额均为分，不使用业务结果作答案。"""
+    if resource is None:
+        return "not_applicable"
     with span("probe.build", agent="VerifierAgent") if span else nullcontext():
         end = (start + timedelta(days=32)).replace(day=1)
         orders = [(1, start.isoformat(), 10000)]
@@ -41,17 +43,16 @@ def check(sql, start, state, *, span=None, context=None, clock=None, resource=No
         # 无退款合计避开 10000，防止内连接丢单与重复累计相互抵消。
         last = (end - timedelta(days=1)).isoformat()
         extra = [(2, last, 6000), (3, last, 6000), (4, end.isoformat(), 7000)]
-        resource = resource or ProbeResource()
         snapshots = (resource.snapshot(orders, [(1, 1500)]),
                      resource.snapshot(orders + extra, [(1, 1000), (1, 500)]))
     values = []
     for index, db in enumerate(snapshots, 1):
         if context is not None:
             db.max_rows = min(context.max_rows, db.max_rows)
-        cm = stage_budget(context, context.sql_timeout, clock) if context is not None else nullcontext()
+        cm = stage_budget(context, min(context.sql_timeout, db.timeout_seconds), clock) if context is not None else nullcontext()
         trace = span("probe.execute", agent="VerifierAgent", snapshot_index=index,
                      snapshot="A" if index == 1 else "B", executed=False) if span else nullcontext({})
-        with trace as event, cm as timeout, operation(state, "probe_db", event):
+        with trace as event, cm as timeout, operation(state, PROBE_DB, event):
             event.update(stage_timeout=timeout,
                          stage_timeout_ms=None if timeout is None else round(timeout * 1000, 3),
                          executed=True)

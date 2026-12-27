@@ -8,9 +8,10 @@ from ..action.sql_action import SQLAction
 from ..core.base_agent import ConversableAgent
 from ..core.errors import AgentBindingError
 from ..core.message import AgentMessage, AgentReviewInfo
-from ..core.middleware import MiddlewarePipeline
+from ..core.middleware import MiddlewarePipeline, PermissionGuardMiddleware
 from ..core.team import AgentTeam, SQLWorkflowConfig
 from ..llm.contracts import GenerateSQLRequest
+from ..resource.base import resolve_sql_policy
 
 
 class SQLAnalystAgent(ConversableAgent[GenerateSQLRequest, AgentMessage]):
@@ -31,7 +32,22 @@ class SQLAnalystAgent(ConversableAgent[GenerateSQLRequest, AgentMessage]):
             action = copy(action)
             action.memory = memory
             action.execution = getattr(memory, "execution", None)
+        resource_policy = resolve_sql_policy(action.resource) if isinstance(action, SQLAction) else None
+        if resource_policy is not None:
+            # 直接入口同样检查资源授权，保留调用方已有的更窄限制和钩子。
+            guards = []
+            for guard in middleware:
+                if isinstance(guard, PermissionGuardMiddleware):
+                    effective = resource_policy if guard.policy is None else resource_policy.restrict(guard.policy)
+                    if effective != guard.policy:
+                        guard = copy(guard)
+                        guard.policy = effective
+                guards.append(guard)
+            if not any(isinstance(guard, PermissionGuardMiddleware) for guard in guards):
+                guards.append(PermissionGuardMiddleware(policy=resource_policy))
+            middleware = guards
         super().bind(context, memory, client, action, *middleware, clock=config.clock)
+        self.resource_policy = resource_policy
         self.renderer, self.workflow_config = renderer, config
         return self
 

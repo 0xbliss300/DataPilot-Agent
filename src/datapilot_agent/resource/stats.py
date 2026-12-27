@@ -12,9 +12,10 @@ _active = ContextVar("resource_operation", default=None)
 
 # 只有公开的内置资源标识可以随 Span 导出。请求内统计允许其他资源。
 BUSINESS_DB = "business_db"
+PROBE_DB = "probe_db"
 TRACE_RESOURCE_TYPES = MappingProxyType({
     BUSINESS_DB: ResourceType.SQL,
-    "probe_db": ResourceType.PROBE,
+    PROBE_DB: ResourceType.PROBE,
     "date_tools": ResourceType.TOOL,
 })
 

@@ -60,6 +60,17 @@ class SpyResource:
         self.on_execute = on_execute
 
     @property
+    def policy(self):
+        return self.inner.policy
+
+    @property
+    def schema(self):
+        return self.inner.schema
+
+    def context_snapshot_id(self):
+        return self.inner.context_snapshot_id()
+
+    @property
     def executions(self):
         return self.inner.executions
 

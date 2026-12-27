@@ -9,7 +9,12 @@ class ProbeResource:
     info = ResourceInfo("probe_db", ResourceType.PROBE, "隔离的反例快照")
 
     def __init__(self, policy=None):
-        self.policy = policy or ResourcePolicy()
+        self._policy = policy or ResourcePolicy()
+
+    @property
+    def policy(self):
+        """合成快照沿用组装时确定的只读授权。"""
+        return self._policy
 
     def snapshot(self, orders, refunds):
         """每个快照的每次执行都重新建库，关闭连接即释放数据。"""

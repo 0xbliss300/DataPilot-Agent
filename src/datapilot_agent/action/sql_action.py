@@ -8,7 +8,7 @@ from ..core.context import AgentContext
 from ..core.middleware import stage_budget
 from ..memory.execution_memory import ExecutionMemory
 from ..resource.base import QueryDenied, QueryError, SQLResource
-from ..resource.stats import operation
+from ..resource.stats import BUSINESS_DB, operation
 
 
 class SQLAction:
@@ -21,11 +21,13 @@ class SQLAction:
         self.memory = memory
 
         self.state = self.span = self.clock = None
+        self.resource_policy = None
 
-    def bind(self, *, state, span=None, clock=None):
+    def bind(self, *, state, span=None, clock=None, resource_policy=None):
         """为当前请求绑定预算计时和追踪，保留原执行器与缓存。"""
         bound = copy(self)
         bound.state, bound.span, bound.clock = state, span, clock
+        bound.resource_policy = resource_policy
         return bound
 
     def run(self, context: AgentContext, payload: SQLInput) -> ActionOutput[QueryResult]:
@@ -35,6 +37,8 @@ class SQLAction:
         # 同轮工具调用按根请求共享。不同授权、快照或行数上限禁止复用结果。
         cache = self.execution.results
         max_rows = min(context.max_rows, getattr(self.resource, "max_rows", context.max_rows))
+        if self.resource_policy is not None:
+            max_rows = min(max_rows, self.resource_policy.max_rows)
         key = self.execution.key(context, self.resource, max_rows, sql)
         hit = key in cache
         stage = "sql.cache" if hit else "sql.execute"
@@ -45,11 +49,13 @@ class SQLAction:
             if hit:
                 if state:
                     state.cache_hits += 1
-                with operation(state, "business_db", event, hit=True):
+                with operation(state, BUSINESS_DB, event, hit=True):
                     event["executed"] = True
             else:
                 # 实际访问资源前取阶段上限与总剩余时间的较小值，超时立即中断。
                 cap = min(context.sql_timeout, getattr(self.resource, "timeout_seconds", context.sql_timeout))
+                if self.resource_policy is not None:
+                    cap = min(cap, self.resource_policy.timeout_seconds)
                 self.execution.record(context, payload, "running", cache_key=key)
                 try:
                     with self.execution.running(key), stage_budget(context, cap, clock) as timeout:
@@ -75,7 +81,7 @@ class SQLAction:
 
     def _execute(self, sql, event, *, timeout_seconds, max_rows):
         try:
-            with operation(self.state, "business_db", event):
+            with operation(self.state, BUSINESS_DB, event):
                 data = self.resource.execute(sql, timeout_seconds=timeout_seconds, max_rows=max_rows)
                 if type(data) is not QueryResult:
                     raise TypeError("SQL 资源必须返回 QueryResult")

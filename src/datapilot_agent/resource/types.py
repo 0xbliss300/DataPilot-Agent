@@ -18,8 +18,11 @@ class ResourceInfo:
     version: str = "1"
 
     def __post_init__(self):
-        if not self.name.isidentifier() or not isinstance(self.resource_type, ResourceType):
+        if (type(self.name) is not str or not self.name.isidentifier()
+                or not isinstance(self.resource_type, ResourceType)):
             raise ValueError("资源名称或类型无效")
+        if type(self.description) is not str or type(self.version) is not str:
+            raise ValueError("资源描述和版本必须为字符串")
 
 
 @dataclass(frozen=True)

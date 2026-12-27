@@ -45,7 +45,7 @@
 
 ## 核心功能
 
-- **受限只读执行与细粒度授权**：所有模型生成的 SQL 统一经由 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询，按表、列和函数授权（预检 + SQLite 授权回调双重把关），默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
+- **受限只读执行与细粒度授权**：会话从 SQL 资源的 `ResourcePolicy` 派生模型可见字段、合成探针和本地工具授权。默认的 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 通过预检和 SQLite 授权回调限制单条只读查询，默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
 - **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
 - **可控 SQL 自修复与风险探针复查**：按预算限制 SQL 生成与修复次数，重复 SQL 触发同一错误即熔断；提供 `F / H / I` 三种复查策略，针对单月净销售额可通过隔离内存[探针](src/datapilot_agent/verification/probe.py)检测拆分退款、同额无退款订单与月末边界等高风险陷阱，发现反例即触发修订。
 - **三层会话记忆与自然追问**：在进程内按会话严格隔离 `ConversationMemory`（对话轮次）、`BusinessMemory`（已确认与待补充业务条件）和 `ExecutionMemory`（单次根请求执行缓存与失败集），自然承接月份、指标与比较方式追问。
@@ -79,8 +79,8 @@
 | :--- | :--- | :--- |
 | **明确问题** | [`ClarifyAction`](src/datapilot_agent/action/clarify_action.py) | 按规则识别越权请求、缺失数据与待补充比较条件；按会话已确认主题补全简短追问 |
 | **生成 SQL** | [`SQLAnalystAgent`](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权 Schema 与业务口径提交模型；中间件校验请求编号、模型版本与终态，拦截空 SQL 与截断响应 |
-| **执行查询** | [`SQLAction`](src/datapilot_agent/action/sql_action.py) | 先查当前根请求执行缓存，再经 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 执行单条只读查询（默认 2 秒 / 100 行上限） |
-| **单月复查** | [`VerifyAction`](src/datapilot_agent/action/verify_action.py) | 按复查策略筛选高风险单月净销售额候选，使用隔离内存合成数据探针检测口径漏洞，反例可触发修订 |
+| **执行查询** | [`SQLAction`](src/datapilot_agent/action/sql_action.py) | 先查当前根请求执行缓存，再向授权的 SQL 资源传入生效超时和行数上限 |
+| **单月复查** | [`VerifyAction`](src/datapilot_agent/action/verify_action.py) | 按复查策略筛选高风险单月净销售额候选，在同一授权上限内使用隔离内存合成数据探针，反例可触发修订 |
 | **两月核对** | [`MonthlyAction`](src/datapilot_agent/action/monthly_action.py) | 比对模型候选与固定参考口径，以整数分核对月份、列数与变化幅度，不一致或耗尽修复预算时回退参考结果 |
 | **返回结果** | [`RenderAction`](src/datapilot_agent/action/render_action.py) | 统一输出 Markdown 表格、对比摘要与探针警告，合法空结果正常返回 |
 
@@ -138,7 +138,14 @@ print(output.data.content if output.status == "success" else output.message)
 - **上下文与版本绑定**：子请求继承根请求的单调时钟起点、资源标签与授权，且只能收紧超时、尝试次数、行数或截止时间。会话追踪使用进程内不透明的 `snapshot_id`（默认基于 SQLite 主库与 WAL 文件状态识别更新，外部快照可通过 `SQLiteResource(..., data_version=...)` 声明）与 `permission_version`（基于策略、Schema、工具与执行限制计算）。
 
 #### 4. 资源授权策略与本地工具调用
-`ChatSession` 初始化时注册并冻结业务库、Schema、独立探针与本地工具（默认演示配置允许 `month_offset`，月份格式 `YYYY-MM`，偏移 `-1200 ~ 1200`）。自定义本地工具通过 `ToolResource.register(ToolSpec(...))` 注册，冻结后可显式调用（不会扩展 `MainAgent` 对外工具列表）。
+
+`ResourceRegistry` 登记资源实例时校验其声明类型和调用签名。会话冻结注册表后将 SQL 和 Schema 交给分析角色、合成探针交给复查角色、本地工具交给工具角色。各角色通过 `ResourcePack` 取资源，子包只能缩小授权范围。实例的注册名称、类型、描述或版本发生变化时，原注册表与角色包拒绝访问。
+
+`ChatSession` 以 SQL 资源公开的 `ResourcePolicy` 生成授权 Schema、探针和工具集，并在资源策略与执行配置之间取更严格的超时和行数上限。自定义 SQL 包装器须公开转发底层真正执行的 `policy`。会话可从策略生成 Schema，资源额外声明的 Schema 或执行上限须与策略一致。注册时校验 `execute(sql, *, timeout_seconds, max_rows)` 的可调用性，实际的只读、表列、函数与执行限额由适配器和驱动落实。
+
+仅提供 `info` 与 `execute` 的旧资源仍可注册并建立隔离上下文。缺少策略或授权字段时，SQL 分析在调用模型前终止。更换 `session.resource` 会重新装配角色授权并重置会话历史，追踪保留。直接装配 `SQLAnalystAgent` 时也会核对 Schema 与复查资源，并按策略收紧执行配置。
+
+可信应用可在冻结前通过 `ToolResource.register(ToolSpec(...))` 注册本地工具，工具集冻结后固定定义和策略。默认演示配置授权 `month_offset`，接受 `YYYY-MM` 格式与 `-1200 ~ 1200` 的月份偏移。可用 `session.invoke_tool()` 显式调用本地工具，主模型工具列表见上表。
 
 ```python
 from pathlib import Path
@@ -190,7 +197,10 @@ DataPilot-Agent/
 │   ├── core/                       # ConversableAgent、Team 编排、RunState、Context、Middleware 与预算
 │   ├── agents/                     # MainAgent、PlannerAgent、SQLAnalystAgent、Clarifier、Verifier、DateAgent 等
 │   ├── action/                     # ActionExecutor、ActionSpec、SQL/Clarify/Verify/Monthly/Render/Tool 动作
-│   ├── resource/                   # ResourcePolicy、只读 SQLiteResource、Schema、隔离探针与本地工具注册
+│   ├── resource/                   # 资源协议、注册校验、角色授权与只读执行
+│   │   ├── registry.py            # 资源注册与冻结
+│   │   ├── pack.py                # 角色资源访问与子包授权
+│   │   └── session.py             # 会话资源、授权 Schema 与执行上限装配
 │   ├── memory/                     # SessionMemory、ConversationMemory、BusinessMemory、ExecutionMemory 与追问解析
 │   ├── verification/               # 单月净销售额风险打分（risk）、策略筛选（policy）与内存探针（probe）
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
@@ -452,6 +462,8 @@ print(session.ask("那 4 月呢？"))
 
 > 相对时间说明：“和上月比”以已确定目标月为准；单独问“上月净销售额”按业务时区（默认 `Asia/Shanghai`）在根请求开始时冻结当天日期，可通过 `ChatSession(client, resource, reference_date=date(2025, 4, 15), timezone="Asia/Shanghai")` 显式注入参考日期。
 
+替换 `session.resource` 后，会话使用新的会话编号、数据快照和授权标签，重新开始累计对话与业务上下文。已完成的脱敏追踪仍可按原会话编号排查。
+
 ### 2. 离线链路追踪与故障排查
 
 演示、命令行与网页入口分别将脱敏追踪写入 `reports/demo-trace.jsonl`、`reports/chat-trace.jsonl` 与 `reports/web-trace.jsonl`（并在同目录生成 `*-summary.jsonl`）。使用 [`scripts/trace.py`](scripts/trace.py) 可完全离线地排查任意请求（默认合并三个日志并输出 JSON，加 `--format text` 切换终端表格与调用树）：
@@ -504,7 +516,10 @@ python -X utf8 -m unittest tests.test_business_resolver tests.test_memory_integr
 # 3. 命令行、主模型调度、网页服务、追踪与单月复查回归测试
 python -X utf8 -m unittest tests.test_local tests.test_main_agent tests.test_web tests.test_team tests.test_session tests.test_tracer tests.test_chat tests.test_verification -v
 
-# 4. 运行完整测试集
+# 4. 资源注册、角色权限和工具冻结回归测试
+python -X utf8 -m unittest tests.test_resource_registry tests.test_resource_policy tests.test_resource_session tests.test_resource_runtime tests.test_tool_resource -v
+
+# 5. 运行完整测试集
 python -X utf8 -m unittest discover -s tests -v
 ```
 

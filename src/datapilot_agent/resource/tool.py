@@ -34,9 +34,19 @@ class ToolResource:
     info = ResourceInfo("date_tools", ResourceType.TOOL, "受控本地工具")
 
     def __init__(self, policy: ResourcePolicy):
-        self.policy = policy
+        self._policy = policy
         self._specs = {}
         self._frozen = False
+
+    @property
+    def policy(self):
+        return self._policy
+
+    @policy.setter
+    def policy(self, policy: ResourcePolicy):
+        if self._frozen:
+            raise ResourceDenied("工具集已冻结")
+        self._policy = policy
 
     def register(self, spec: ToolSpec):
         """在可信组装阶段注册。输入输出均为带标量字段的 dataclass。"""
