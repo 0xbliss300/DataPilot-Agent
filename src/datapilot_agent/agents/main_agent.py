@@ -1,6 +1,7 @@
 """通用对话与多步工具调度。每个网页会话独享一个 MainAgent。"""
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 import json
 import re
 from time import monotonic, perf_counter
@@ -48,14 +49,21 @@ class SalesTool(Agent):
         self.warning = self.revised_unverified = False
         self.clock = clock or session.clock
 
-    def receive(self, question, *, root_context=None):
+    def receive(self, question, *, root_context=None, parent_context=None, clock=None):
         start = perf_counter()
         attempts = []
         table = None
         candidate_rows = None
         tool_name = "compare_months" if question.endswith("订单退款净销售额汇总") else "query_sales"
-        context = root_context or (self.parent.child("sql_analyst", model=self.model) if self.parent else
-                   self.session.root_context(deadline=self.deadline, budget=self.budget, clock=self.clock))
+        parent = parent_context or self.parent
+        clock = clock or self.clock
+        if root_context is not None:
+            context = root_context
+        elif parent is not None:
+            model = replace(self.model, timeout_seconds=min(self.model.timeout_seconds, parent.llm_timeout))
+            context = parent.child("sql_analyst", model=model)
+        else:
+            context = self.session.root_context(deadline=self.deadline, budget=self.budget, clock=clock)
         self.emit(tool_name, question)
 
         verifying = False
@@ -94,7 +102,7 @@ class SalesTool(Agent):
                     observer=observe,
                     turn_cache=self.cache,
                     emit=progress,
-                    context=context, clock=self.clock,
+                    context=context, clock=clock,
                 )
                 if table and root_context is None:
                     # 一般查询只显示表格外的复查警告，月度核对保留计算结论。
@@ -142,6 +150,10 @@ class SalesTool(Agent):
             reason=reason,
             elapsed=round(perf_counter() - start, 2),
         )
+
+    def receive_planned(self, question, context, clock):
+        """规划查询继承父请求的权限、数据版本和截止时间。"""
+        return self.receive(question, parent_context=context, clock=clock)
 
     @staticmethod
     def observation(result):
@@ -230,9 +242,15 @@ class MainAgent(Agent):
         ])
         budget_guard = pipeline.get(BudgetGuardMiddleware)
         # 入口拒绝只保留根记录，等待耗时仍计入根。
+        release_span = partial(self.session.tracer.span, context.request_id, "memory.release",
+                               **context.trace_fields(), turn=turn)
+        execution_scope = (
+            nullcontext() if denied
+            else memory.execution_scope(context, release_span=release_span)
+        )
         with pipeline.around(
             context, "request", agent="MainAgent", queue_detail=not denied,
-        ) as root:
+        ) as root, execution_scope:
             if denied:
                 emit("ClarifierAgent", "权限拒绝")
                 root.update(
@@ -382,9 +400,6 @@ class MainAgent(Agent):
                 root["error_code"] = stop_reason
                 emit("MainAgent", "本轮停止")
             finally:
-                with self.session.tracer.span(context.request_id, "memory.release",
-                                              **context.trace_fields(), turn=turn):
-                    memory.release(context)
                 pipeline.reset()
                 if not stop_reason:
                     if completed:

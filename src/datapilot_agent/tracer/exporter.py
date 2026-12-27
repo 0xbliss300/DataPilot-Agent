@@ -28,11 +28,11 @@ class CompletedTrace:
 
 class TraceExporter(Protocol):
     def export(self, trace: CompletedTrace) -> None:
-        """导出一条已完成的链路，写入失败抛出异常。"""
+        """接收一条完成链路。抛出异常时，调用方会重试提交同一链路。"""
         ...
 
     def flush(self) -> None:
-        """刷新已写入的记录，失败抛出异常。"""
+        """刷新已接收的链路。抛出异常时，调用方会重试刷新。"""
         ...
 
 

@@ -3,19 +3,26 @@ from dataclasses import dataclass
 from enum import StrEnum
 import re
 
+from ..resource.stats import TRACE_RESOURCE_FIELDS, TRACE_RESOURCE_TYPES
 from .status import CATEGORIES, STATUSES, STOP_REASONS, SkipReason, TraceStage, VERDICTS
 
 SCHEMA_VERSION = "2"
+# 标识是公开追踪协议的一部分，运行时从业务请求或扩展注册中读取的名称不可自动导出。
+_AGENTS = frozenset("""Web MainAgent PlannerAgent AgentTeam SalesTool ClarifierAgent ClarifyAction
+                      ConversableAgent DateAgent ToolAgent SQLAnalystAgent SQLAction VerifierAgent
+                      RenderAction ToolAction""".split())
+_AGENT_NAMES = frozenset({"main", "planner", "sql_analyst", "date", "tool"})
+_TOOL_NAMES = frozenset({"query_sales", "compare_months", "month_offset"})
+_PROVIDERS = frozenset({"mock", "local", "openai", "anthropic", "dual", "unknown"})
 _BOOL = set("""ok cache_hit model_verified read_only executed triggered eligible completed selected
               counterexample warning revised_unverified approved""".split())
 _COUNT = set("""turn attempt input_tokens output_tokens max_attempts max_rows main_calls replans tool_calls
-               llm_calls sql_calls probe_calls cache_hits snapshot_index seed row_count sql_precheck_denied
-               resource_requests resource_driver_calls resource_handler_calls resource_successes
-               resource_execution_denied resource_timeouts resource_errors resource_cache_hits
-               resource_precheck_denied""".split())
+               llm_calls sql_calls probe_calls cache_hits snapshot_index seed row_count sql_precheck_denied""".split())
+_COUNT.update(key for key, kind in TRACE_RESOURCE_FIELDS.values() if kind is int)
 _NUM = set("""deadline llm_timeout sql_timeout stage_timeout stage_timeout_ms elapsed_ms self_ms start_offset_ms
               end_offset_ms budget_total_ms budget_remaining_before_ms budget_remaining_after_ms
-              queue_ms resource_elapsed_ms""".split())
+              queue_ms""".split())
+_NUM.update(key for key, kind in TRACE_RESOURCE_FIELDS.values() if kind is float)
 _RATIO = {"risk", "risk_threshold", "probe_budget_ratio"}
 _LABEL = set("""conv_id request_id root_request_id parent_request_id candidate_id previous_candidate_id
                 snapshot_id permission_version model_version prompt_version
@@ -23,14 +30,10 @@ _LABEL = set("""conv_id request_id root_request_id parent_request_id candidate_i
 _REASON = STOP_REASONS | frozenset(item.value for item in SkipReason)
 _ENUM = {
     "stage": set(item.value for item in TraceStage),
-    "agent": set("""Web MainAgent PlannerAgent AgentTeam SalesTool ClarifierAgent ClarifyAction
-                  ConversableAgent DateAgent ToolAgent SQLAnalystAgent SQLAction VerifierAgent RenderAction ToolAction""".split()),
-    "agent_name": {"main", "planner", "sql_analyst", "date", "tool"},
-    "tool_name": {"query_sales", "compare_months", "month_offset"},
-    "resource_name": {"business_db", "probe_db", "date_tools"},
-    "resource_type": {"sql", "probe", "tool"},
-    "provider": {"mock", "local", "openai", "anthropic", "dual", "unknown"},
-    "source": {"mock", "local", "openai", "anthropic", "dual", "unknown"},
+    "agent": _AGENTS, "agent_name": _AGENT_NAMES, "tool_name": _TOOL_NAMES,
+    "resource_name": TRACE_RESOURCE_TYPES.keys(),
+    "resource_type": frozenset(kind.value for kind in TRACE_RESOURCE_TYPES.values()),
+    "provider": _PROVIDERS, "source": _PROVIDERS,
     "schema_version": {SCHEMA_VERSION}, "status": STATUSES, "verdict": VERDICTS,
     "error_category": set(CATEGORIES.values()), "error_code": STOP_REASONS,
     "stop_reason": STOP_REASONS, "revision_reason": STOP_REASONS, "reason": _REASON,

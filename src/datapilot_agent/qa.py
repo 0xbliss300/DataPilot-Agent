@@ -206,29 +206,30 @@ class ChatSession:
         if self.schema.columns != SchemaResource.columns and (
                 request.schema != self.schema.tables() or request.rules != self.schema.prompt_rules(context.prompt_version)):
             raise ValueError("请求包含未授权的元数据")
+        action = SQLAction(self.resource, self.memory, observer,
+                           None if turn_cache is self.memory.results else turn_cache)
+        scoped_execution = self.memory.scoped_execution(context, action.execution)
+        if scoped_execution is not None:
+            action.execution = scoped_execution
         agent = SQLAnalystAgent().bind(
             context,
             self.memory,
             self.client,
-            SQLAction(self.resource, self.memory, observer, turn_cache),
+            action,
             RenderAction(labels),
             BudgetGuardMiddleware(clock=clock),
             TracingMiddleware(self.tracer),
             PermissionGuardMiddleware(policy=getattr(self.resource, "policy", None)),
             workflow_config=SQLWorkflowConfig(
                 clock=clock, emit=emit, policy=self.policy, probe_resource=self.probe_resource,
-                item_id=request.request_id if item_id is None else item_id, release_execution=True,
+                item_id=request.request_id if item_id is None else item_id,
+                release_execution=scoped_execution is None,
             ),
         ).build()
         try:
             return UserProxyAgent(agent).receive(request).content
         finally:
             self.last_state = agent.state
-            # 独立调用的子上下文没有外层主请求负责回收，只保留活动根下的共享数据。
-            if context.parent_request_id is None or not self.tracer.active:
-                self.memory.execution.release(context, standalone=True)
-                if turn_cache is not None:
-                    agent.action.execution.release(context, standalone=True)
 
 
 def ask(question, client, resource):

@@ -1,5 +1,6 @@
 """执行主模型的月度指标计划。只接受已授权的指标和自然月，并共享外层截止时间与追踪树。"""
 from contextlib import nullcontext
+from functools import partial
 import inspect
 import re
 from time import monotonic
@@ -120,7 +121,12 @@ class PlannerAgent(Agent):
 
     def receive(self, plan):
         """接收主模型选择的指标顺序，保留成功步骤，失败时仅调整未完成任务。"""
-        with self._span("planner.run") as span_event:
+        memory = getattr(getattr(self.tool, "session", None), "memory", None)
+        execution_scope = (
+            memory.execution_scope(self.context, release_span=partial(self._span, "memory.release"))
+            if memory is not None else nullcontext()
+        )
+        with self._span("planner.run") as span_event, execution_scope:
             with self._span("planner.validate") as check:
                 try:
                     if set(plan) != {"start", "end", "steps"}:
@@ -175,9 +181,13 @@ class PlannerAgent(Agent):
         q = (f"按月统计{label}，使用 {condition} 筛选并按月份分组。{join}"
              f"依次输出 {group}、{expr}，每月一行。")
         def _run_query():
-            res = self.send(self.tool, q)
-            self.results.append(res)
-            return res
+            receive_planned = getattr(self.tool, "receive_planned", None)
+            if callable(receive_planned):
+                result = receive_planned(q, self.context, self.clock)
+            else:
+                result = self.send(self.tool, q)
+            self.results.append(result)
+            return result
 
         result = self.pipeline.run_action(
             self.context,

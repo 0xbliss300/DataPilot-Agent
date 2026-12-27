@@ -9,6 +9,7 @@ import logging
 from threading import RLock
 from time import monotonic
 from uuid import uuid4
+from weakref import ref
 
 from .exporter import CompletedTrace, JsonlExporter, TraceExporter
 from .records import ALLOWED_FIELDS, SCHEMA_VERSION, SpanRecord, sanitize_span
@@ -16,6 +17,7 @@ from .status import normalize_status
 from .summary import build_summary
 
 _LOG = logging.getLogger(__name__)
+_DROP_WARNING_INTERVAL = 60
 
 
 def _ms(seconds):
@@ -56,8 +58,38 @@ class _Frame:
                     budget_remaining_before_ms=remaining(start), budget_remaining_after_ms=remaining(end))
 
 
+@dataclass
+class _PendingTrace:
+    trace: CompletedTrace
+    exporters: dict = field(default_factory=dict)
+
+    def write(self, exporter):
+        if type(exporter) is JsonlExporter:
+            exporter.export(self.trace)
+            exporter.flush()
+            return
+        # 按实例身份区分目标。确认跟随队列条目，避免被自定义导出器持有的快照反向引用。
+        self.exporters = {key: state for key, state in self.exporters.items() if state[0]() is not None}
+        key = id(exporter)
+        state = self.exporters.get(key)
+        if state is None:
+            try:
+                target = ref(exporter)
+            except TypeError:
+                # 兼容无法弱引用的导出器，随链路释放其身份引用。
+                target = lambda: exporter
+            # 自定义导出器可以保留或修改收到的快照，不影响待导出队列。
+            exporter.export(CompletedTrace(deepcopy(self.trace.records), deepcopy(self.trace.summary)))
+            self.exporters[key] = (target, False)
+        elif state[1]:
+            return
+        # 已接受的链路在刷新失败后只重试刷新。
+        exporter.flush()
+        self.exporters[key] = (self.exporters[key][0], True)
+
+
 class Tracer:
-    """每个根请求独立收集，跨轮通过 conv_id 关联。失败时按完整链路限制留存。"""
+    """独立收集每个根请求，跨轮通过 conv_id 关联，按记录数限制完整链路留存。"""
 
     def __init__(self, source="mock", *, clock=None, max_pending=1000, exporter: TraceExporter | None = None):
         if type(max_pending) is not int or max_pending <= 0:
@@ -68,7 +100,12 @@ class Tracer:
         self.exporter = exporter
         self._parent = ContextVar("parent", default=None)
         self._completed = deque()
+        self._pending_records = 0
+        self._dropped_traces = 0
+        self._dropped_records = 0
+        self._next_drop_warning = float("-inf")
         self._lock = RLock()
+        self._export_lock = RLock()
 
     @property
     def active(self):
@@ -79,7 +116,7 @@ class Tracer:
     def records(self):
         """按结束顺序返回已完成链路中的冻结记录。"""
         with self._lock:
-            return tuple(record for trace in self._completed for record in trace.records)
+            return tuple(record for pending in self._completed for record in pending.trace.records)
 
     @property
     def spans(self):
@@ -90,7 +127,19 @@ class Tracer:
     def summaries(self):
         """每条完成链路的独立汇总副本。"""
         with self._lock:
-            return [deepcopy(trace.summary) for trace in self._completed]
+            return [deepcopy(pending.trace.summary) for pending in self._completed]
+
+    @property
+    def dropped_traces(self):
+        """当前实例因容量丢弃的累计链路数。"""
+        with self._lock:
+            return self._dropped_traces
+
+    @property
+    def dropped_records(self):
+        """当前实例因容量丢弃的累计 Span 记录数。"""
+        with self._lock:
+            return self._dropped_records
 
     @contextmanager
     def span(self, request_id, stage, *, source=None, conv_id=None, agent=None, provider=None,
@@ -139,9 +188,41 @@ class Tracer:
             if parent:
                 parent.children.append((start, end))
             else:
-                summary = build_summary([r.to_dict() for r in frame.records])
-                with self._lock:
-                    self._completed.append(CompletedTrace(tuple(frame.records), summary))
+                self._publish(frame.records)
+
+    def _publish(self, records):
+        size = len(records)
+        if size > self.max_pending:
+            self._count_drops(1, size)
+            return
+        summary = build_summary([r.to_dict() for r in records])
+        dropped = dropped_records = 0
+        with self._lock:
+            while self._pending_records + size > self.max_pending:
+                dropped_records += self._discard_oldest()
+                dropped += 1
+            self._completed.append(_PendingTrace(CompletedTrace(tuple(records), summary)))
+            self._pending_records += size
+        if dropped:
+            self._count_drops(dropped, dropped_records)
+
+    def _count_drops(self, traces, records):
+        # 计数保留全部淘汰，日志每分钟最多输出一次。
+        with self._lock:
+            self._dropped_traces += traces
+            self._dropped_records += records
+            now = monotonic()
+            if now < self._next_drop_warning:
+                return
+            self._next_drop_warning = now + _DROP_WARNING_INTERVAL
+            total_traces, total_records = self._dropped_traces, self._dropped_records
+        _LOG.warning("追踪达到留存上限 %d，累计淘汰 %d 条链路（%d 条记录）",
+                     self.max_pending, total_traces, total_records)
+
+    def _discard_oldest(self):
+        size = len(self._completed.popleft().trace.records)
+        self._pending_records -= size
+        return size
 
     def _resolve_exporter(self, target) -> TraceExporter:
         if hasattr(target, "export") and hasattr(target, "flush"):
@@ -149,25 +230,24 @@ class Tracer:
         return JsonlExporter(target)
 
     def _write(self, target, *, release):
-        with self._lock:
-            written = 0
+        # 只串行化导出。发布和内存释放可以在导出器执行 I/O 时继续。
+        with self._export_lock:
+            with self._lock:
+                batch = tuple(self._completed)
             try:
                 exporter = self._resolve_exporter(target)
-                for trace in self._completed:
-                    exporter.export(trace)
-                    exporter.flush()
-                    written += 1
+                for pending in batch:
+                    pending.write(exporter)
+                    if release:
+                        with self._lock:
+                            # 淘汰或并发清空后，队首可能已属于其它快照。
+                            if self._completed and self._completed[0] is pending:
+                                self._discard_oldest()
                 return True
             except Exception:
-                if release:
-                    for _ in range(written):
-                        self._completed.popleft()
-                count = sum(len(t.records) for t in self._completed)
-                dropped = 0
-                while count > self.max_pending:
-                    count -= len(self._completed.popleft().records)
-                    dropped += 1
-                _LOG.warning("追踪导出失败，保留 %d 条记录待重试，淘汰 %d 条链路", count, dropped)
+                with self._lock:
+                    count = self._pending_records
+                _LOG.warning("追踪导出失败，当前保留 %d 条记录", count)
                 return False
 
     def export(self, path=None):
@@ -178,9 +258,10 @@ class Tracer:
         return self._write(target, release=False)
 
     def release(self, path=None):
-        """有路径或 exporter 时先导出，成功后释放。无参数直接释放完成链路，不影响活动请求。"""
+        """显式指定目标时先导出，再释放已确认链路。无参数直接释放完成链路。"""
+        if path is not None:
+            return self._write(path, release=True)
         with self._lock:
-            if path is not None and not self._write(path, release=True):
-                return False
             self._completed.clear()
-            return True
+            self._pending_records = 0
+        return True

@@ -1,9 +1,7 @@
 """执行状态、业务结果和错误类别分别统计，禁止把异常文本当作错误码。"""
 from enum import StrEnum
 
-import httpx
-
-from ..resource.errors import ResourceDenied, QueryError
+from ..core.errors import CATEGORIES, ERROR_CODES, STOP_REASONS, ErrorCategory, classify_exception
 
 
 class TraceStatus(StrEnum):
@@ -58,19 +56,6 @@ class TraceStage(StrEnum):
     UNKNOWN = "unknown"
 
 
-class ErrorCategory(StrEnum):
-    """错误归因大类枚举。"""
-    MODEL = "MODEL"
-    NETWORK = "NETWORK"
-    SQL = "SQL"
-    PERMISSION = "PERMISSION"
-    BUDGET = "BUDGET"
-    TIMEOUT = "TIMEOUT"
-    VERIFICATION = "VERIFICATION"
-    RESOURCE = "RESOURCE"
-    INTERNAL = "INTERNAL"
-
-
 class Verdict(StrEnum):
     """复查结论枚举。"""
     PASS = "pass"
@@ -106,21 +91,6 @@ class SkipReason(StrEnum):
 
 STATUSES = frozenset(item.value for item in TraceStatus)
 VERDICTS = frozenset(item.value for item in Verdict)
-_GROUPS = {
-    ErrorCategory.MODEL.value: "MODEL_MISMATCH MODEL_UNAVAILABLE INVALID_RESPONSE TRUNCATED",
-    ErrorCategory.NETWORK.value: "NETWORK_ERROR HTTP_ERROR CONNECTION_ERROR",
-    ErrorCategory.SQL.value: "UNKNOWN_COLUMN SQL_ERROR",
-    ErrorCategory.PERMISSION.value: "DENIED TOOL_NOT_ALLOWED",
-    ErrorCategory.BUDGET.value: "BUDGET_EXHAUSTED",
-    ErrorCategory.TIMEOUT.value: "TIMEOUT",
-    ErrorCategory.VERIFICATION.value: ("PROBE_ERROR DUPLICATED_ORDER_AMOUNT NET_SALES_MISMATCH COLUMN_COUNT "
-                                       "INVALID_PLAN INVALID_ROWS METRIC_MISMATCH INVALID_STRATEGY"),
-    ErrorCategory.RESOURCE.value: "QUERY_LIMIT RESOURCE_ERROR TOOL_ERROR",
-    ErrorCategory.INTERNAL.value: "RUNTIME_ERROR INTERNAL_ERROR INVALID_INPUT REPEATED_ERROR",
-}
-CATEGORIES = {code: category for category, codes in _GROUPS.items() for code in codes.split()}
-ERROR_CODES = frozenset(CATEGORIES)
-STOP_REASONS = ERROR_CODES | {"SUCCESS", "CLARIFY", "MISSING_TOPIC", "UNSUPPORTED", "CANCELLED"}
 
 
 def _as_str(value):
@@ -138,29 +108,18 @@ def normalize_status(event, exc):
     code = _as_str(event.get("error_code"))
     if type(code) is not str or code not in STOP_REASONS:
         code = None
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
-        status, code = "failed", "TIMEOUT"
-    elif status == "denied" or code == "DENIED" or isinstance(exc, (PermissionError, ResourceDenied)):
+    if exc is not None:
+        decision = classify_exception(exc, stage=stage, explicit_code=code, denied=status == "denied")
+        status, code = decision.status, decision.code
+    elif status == "denied" or code == "DENIED":
         status, code = "denied", code if code in ("TOOL_NOT_ALLOWED", "INVALID_INPUT") else "DENIED"
-    elif exc is not None and stage in ("probe.build", "probe.execute"):
-        status, code = "failed", "PROBE_ERROR"
-    elif exc is not None and type(exc_code := _as_str(getattr(exc, "code", None))) is str and exc_code in ERROR_CODES:
-        status, code = ("denied" if exc_code == "DENIED" else "failed"), exc_code
-    elif isinstance(exc, (ConnectionError, httpx.TransportError)):
-        status, code = "failed", "NETWORK_ERROR"
-    elif isinstance(exc, httpx.HTTPStatusError):
-        status, code = "failed", "MODEL_UNAVAILABLE"
-    elif isinstance(exc, QueryError):
-        status, code = "failed", "SQL_ERROR"
-    elif exc is not None:
-        status = "failed"
-        code = code or "INTERNAL_ERROR"
     if status == "failed" and code not in ERROR_CODES:
         code = "INTERNAL_ERROR"
     # 请求终止原因和非致命警告分开，保留已经成功的查询状态。
-    if stage in ("request", "sql.request"):
+    if stage in (TraceStage.REQUEST, TraceStage.SQL_REQUEST):
         reason = _as_str(event.get("stop_reason"))
-        if type(reason) is not str or reason not in STOP_REASONS:
+        if (type(reason) is not str or reason not in STOP_REASONS
+                or (reason == "SUCCESS" and status in (TraceStatus.FAILED, TraceStatus.DENIED))):
             event["stop_reason"] = code if status != "success" else "SUCCESS"
         else:
             event["stop_reason"] = reason

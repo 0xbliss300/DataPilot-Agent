@@ -1,7 +1,10 @@
 """对单条调用链的已脱敏 Span 作纯内存汇总，在线写入和离线回放共用。"""
 from typing import TypedDict
 from dataclasses import asdict
-from ..resource.stats import ResourceStats
+
+from ..resource.stats import BUSINESS_DB, TRACE_RESOURCE_FIELDS, TRACE_RESOURCE_TYPES, ResourceStats
+from .records import SCHEMA_VERSION
+from .status import TraceStage, TraceStatus
 
 
 class TraceSummary(TypedDict):
@@ -63,6 +66,35 @@ def _token(row, key):
     return value if type(value) is int and value >= 0 else None
 
 
+def verification_decisions(spans):
+    """旧日志只记录 verify 包装层，新日志以决策事件为准。"""
+    decisions = [row for row in spans if row.get("stage") == TraceStage.VERIFY_DECISION]
+    return decisions or [
+        row for row in spans if row.get("stage") == TraceStage.VERIFY and row.get("verdict")
+    ]
+
+
+def sum_resources(resource_counts):
+    """合并各组已清洗的资源计数与耗时，返回 Trace 公开资源的累计值。"""
+    totals = {}
+    for group in resource_counts:
+        for name, increments in group.items():
+            if name in TRACE_RESOURCE_TYPES:
+                totals.setdefault(name, ResourceStats()).add(increments)
+    return {name: asdict(total) for name, total in totals.items()}
+
+
+def _span_resource_counts(spans):
+    for row in spans:
+        name = row.get("resource_name")
+        if name in TRACE_RESOURCE_TYPES:
+            yield {name: {field: row.get(span_key)
+                          for field, (span_key, _) in TRACE_RESOURCE_FIELDS.items()}}
+        # 预检在进入 SQLAction 之前被拒绝，只能由请求记录提供。
+        if denied := row.get("sql_precheck_denied"):
+            yield {BUSINESS_DB: {"requests": denied, "precheck_denied": denied}}
+
+
 def build_summary(spans: list[dict]) -> TraceSummary:
     """输入一条链的去重事件，返回毫秒、调用数及使用量。缺根时抛 ValueError。"""
     root = next((r for r in reversed(spans) if not r.get("parent_span_id")), None)
@@ -71,26 +103,23 @@ def build_summary(spans: list[dict]) -> TraceSummary:
 
     def calls(stage):
         return [r for r in spans if r.get("stage") == stage
-                and r.get("executed") is not False and r.get("status") != "skipped"]
+                and r.get("executed") is not False and r.get("status") != TraceStatus.SKIPPED]
 
-    main = calls("main.generate")
-    replan = calls("planner.replan")
-    sql_model = calls("llm.generate")
-    models = main + replan + sql_model + calls("agent.thinking")
-    sql = calls("sql.execute")
-    probes = calls("probe.execute")
+    main = calls(TraceStage.MAIN_GENERATE)
+    replan = calls(TraceStage.PLANNER_REPLAN)
+    sql_model = calls(TraceStage.LLM_GENERATE)
+    models = main + replan + sql_model + calls(TraceStage.AGENT_THINKING)
+    sql = calls(TraceStage.SQL_EXECUTE)
+    probes = calls(TraceStage.PROBE_EXECUTE)
     usage = [(_token(r, "input_tokens"), _token(r, "output_tokens")) for r in models]
     reported = sum(i is not None and o is not None for i, o in usage)
     complete = reported == len(models)
     inputs = sum(i or 0 for i, _ in usage)
     outputs = sum(o or 0 for _, o in usage)
 
-    # 旧日志只有 verify 包装层。新日志只取决策，避免同一反例计算两次。
-    decisions = [r for r in spans if r.get("stage") == "verify.decision"]
-    if not decisions:
-        decisions = [r for r in spans if r.get("stage") == "verify" and r.get("verdict")]
+    decisions = verification_decisions(spans)
     verdicts = [r.get("verdict") for r in decisions]
-    policies = [r for r in spans if r.get("stage") == "policy.decide"]
+    policies = [r for r in spans if r.get("stage") == TraceStage.POLICY_DECIDE]
     triggered = (sum(r.get("triggered") is True for r in policies) if policies else
                  sum(v in ("pass", "revise", "error") for v in verdicts))
     completed = sum(r.get("completed", r.get("verdict") in ("pass", "revise")) is True
@@ -101,35 +130,23 @@ def build_summary(spans: list[dict]) -> TraceSummary:
     retries = sum((r.get("attempt") or 0) > 1 for r in sql_model)
     strategy = root.get("strategy") or next((r["strategy"] for r in spans if r.get("strategy")), None)
     # 只有旧格式可回退到探针计数器；根计数已含各 SQL 子任务，二者不可相加。
-    legacy = root.get("schema_version") != "2"
+    legacy = root.get("schema_version") != SCHEMA_VERSION
     probe_count = len(probes)
     if legacy and not probes:
         probe_count = root.get("probe_calls") or sum(
-            r.get("probe_calls") or 0 for r in spans if r.get("stage") == "sql.request"
+            r.get("probe_calls") or 0 for r in spans if r.get("stage") == TraceStage.SQL_REQUEST
         )
     queue_ms = root.get("queue_ms")
-    if queue_ms is None and (not legacy or calls("queue.wait")):
-        queue_ms = _elapsed(calls("queue.wait"))
+    queued = calls(TraceStage.QUEUE_WAIT)
+    if queue_ms is None and (not legacy or queued):
+        queue_ms = _elapsed(queued)
     warnings = {code for r in spans for code in r.get("warning_codes") or ()}
     if "error" in verdicts:
         warnings.add("PROBE_ERROR")
     if any(r.get("revised_unverified") is True for r in spans):
         warnings.add("REVISED_UNVERIFIED")
-    resources = {}
-    zero = asdict(ResourceStats())
-    for row in spans:
-        name = row.get("resource_name")
-        if name in ("business_db", "probe_db", "date_tools"):
-            counts = resources.setdefault(name, zero.copy())
-            for field in zero:
-                counts[field] += row.get("resource_" + field) or 0
-        # 预检在进入 SQLAction 之前被拒绝，只能由请求记录提供。
-        if row.get("sql_precheck_denied"):
-            counts = resources.setdefault("business_db", zero.copy())
-            for field in ("requests", "precheck_denied"):
-                counts[field] += row["sql_precheck_denied"]
     return TraceSummary(
-        resources=resources,
+        resources=sum_resources(_span_resource_counts(spans)),
         schema_version=root.get("schema_version", "1"),
         trace_id=root.get("trace_id"), conv_id=root.get("conv_id"),
         root_request_id=root.get("root_request_id") or root.get("request_id"),
@@ -138,7 +155,7 @@ def build_summary(spans: list[dict]) -> TraceSummary:
         error_code=root.get("error_code"), error_category=root.get("error_category"),
         total_model_calls=len(models), main_model_calls=len(main), replan_model_calls=len(replan),
         sql_model_calls=len(sql_model), sql_calls=len(sql), probe_calls=probe_count,
-        cache_hits=len(calls("sql.cache")), retry_count=retries,
+        cache_hits=len(calls(TraceStage.SQL_CACHE)), retry_count=retries,
         input_tokens=inputs if all(i is not None for i, _ in usage) else None,
         output_tokens=outputs if all(o is not None for _, o in usage) else None,
         total_tokens=inputs + outputs if complete else None, known_input_tokens=inputs,

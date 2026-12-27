@@ -1,8 +1,7 @@
 """结构化异常体系与单一错误分类源。
 
-所有受控业务异常继承 AgentError，并保持对标准异常类（ValueError/RuntimeError）的兼容继承顺序，
-确保现有按标准异常捕获的调用方不受影响。错误分类结果统一查询 tracer.status.CATEGORIES，
-不在此处复制第二份分类映射表。
+所有受控业务异常继承 AgentError，并保持对标准异常类（ValueError/RuntimeError）的兼容继承顺序。
+中间件通知和分类缓存由本模块管理，纯分类由追踪与编排共用。
 """
 from dataclasses import dataclass
 from enum import StrEnum
@@ -10,8 +9,37 @@ from enum import StrEnum
 import httpx
 
 from ..llm.errors import ModelServiceError
-from ..resource.errors import ResourceDenied, QueryError
-from ..tracer.status import CATEGORIES, ERROR_CODES, STOP_REASONS
+from ..resource.errors import QueryError, ResourceDenied
+
+
+class ErrorCategory(StrEnum):
+    """错误归因大类枚举。"""
+    MODEL = "MODEL"
+    NETWORK = "NETWORK"
+    SQL = "SQL"
+    PERMISSION = "PERMISSION"
+    BUDGET = "BUDGET"
+    TIMEOUT = "TIMEOUT"
+    VERIFICATION = "VERIFICATION"
+    RESOURCE = "RESOURCE"
+    INTERNAL = "INTERNAL"
+
+
+_GROUPS = {
+    ErrorCategory.MODEL.value: "MODEL_MISMATCH MODEL_UNAVAILABLE INVALID_RESPONSE TRUNCATED",
+    ErrorCategory.NETWORK.value: "NETWORK_ERROR HTTP_ERROR CONNECTION_ERROR",
+    ErrorCategory.SQL.value: "UNKNOWN_COLUMN SQL_ERROR",
+    ErrorCategory.PERMISSION.value: "DENIED TOOL_NOT_ALLOWED",
+    ErrorCategory.BUDGET.value: "BUDGET_EXHAUSTED",
+    ErrorCategory.TIMEOUT.value: "TIMEOUT",
+    ErrorCategory.VERIFICATION.value: ("PROBE_ERROR DUPLICATED_ORDER_AMOUNT NET_SALES_MISMATCH COLUMN_COUNT "
+                                       "INVALID_PLAN INVALID_ROWS METRIC_MISMATCH INVALID_STRATEGY"),
+    ErrorCategory.RESOURCE.value: "QUERY_LIMIT RESOURCE_ERROR TOOL_ERROR",
+    ErrorCategory.INTERNAL.value: "RUNTIME_ERROR INTERNAL_ERROR INVALID_INPUT REPEATED_ERROR",
+}
+CATEGORIES = {code: category for category, codes in _GROUPS.items() for code in codes.split()}
+ERROR_CODES = frozenset(CATEGORIES)
+STOP_REASONS = ERROR_CODES | {"SUCCESS", "CLARIFY", "MISSING_TOPIC", "UNSUPPORTED", "CANCELLED"}
 
 
 def _as_str(value):
@@ -91,12 +119,47 @@ class LoopDetectedError(RuntimeError, AgentError):
 
 @dataclass(frozen=True)
 class ErrorDecision:
-    """异常分类决策结果，供追踪、中间件与上层编排统一消费。"""
-
+    """供追踪、中间件与编排共用的结构化分类。"""
     code: str
     category: str | None
     status: str
     retryable: bool
+
+
+def classify_exception(
+    exc: BaseException, *, stage="", explicit_code=None, denied=False, middleware_code=None,
+) -> ErrorDecision:
+    """按超时、权限、探针、结构化错误与显式分类的顺序判定，不读取异常文本。"""
+    retryable = False
+    status = "failed"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        code = "TIMEOUT"
+    elif denied or explicit_code == "DENIED" or isinstance(exc, (PermissionError, ResourceDenied)):
+        status = "denied"
+        code = explicit_code if explicit_code in ("TOOL_NOT_ALLOWED", "INVALID_INPUT") else "DENIED"
+    elif stage in ("probe.build", "probe.execute"):
+        code = "PROBE_ERROR"
+    elif (isinstance(exc, (AgentError, ModelServiceError))
+          and type(exc_code := _as_str(exc.code)) is str and exc_code in ERROR_CODES):
+        code = exc_code
+        retryable = bool(getattr(exc, "retryable", False))
+    elif type(explicit_code) is str and explicit_code in ERROR_CODES:
+        code = explicit_code
+    elif type(middleware_code) is str and middleware_code in ERROR_CODES:
+        code = middleware_code
+    elif isinstance(exc, (ConnectionError, httpx.TransportError)):
+        code = "NETWORK_ERROR"
+    elif isinstance(exc, httpx.HTTPStatusError):
+        code = "MODEL_UNAVAILABLE"
+    elif isinstance(exc, QueryError):
+        code, retryable = "SQL_ERROR", True
+    elif isinstance(exc, RuntimeError):
+        code = "RUNTIME_ERROR"
+    else:
+        code = "INTERNAL_ERROR"
+    if code == "DENIED":
+        status = "denied"
+    return ErrorDecision(code, CATEGORIES[code], status, retryable)
 
 
 def _notify_middleware(
@@ -117,19 +180,9 @@ def _notify_middleware(
     found: str | None = None
     for item in middleware:
         raw = _as_str(item.on_error(context, stage, exc))
-        if found is None and type(raw) is str and raw in STOP_REASONS:
+        if found is None and type(raw) is str and raw in ERROR_CODES:
             found = raw
     return found
-
-
-def _decision(code: str, *, status: str | None = None, retryable: bool = False) -> ErrorDecision:
-    resolved_status = status if status is not None else ("denied" if code == "DENIED" else "failed")
-    return ErrorDecision(
-        code=code,
-        category=CATEGORIES.get(code),
-        status=resolved_status,
-        retryable=retryable,
-    )
 
 
 def classify_error(
@@ -159,26 +212,7 @@ def classify_error(
 
     mw_code = _notify_middleware(exc, context, stage, middleware, notified)
 
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
-        decision = _decision("TIMEOUT", status="failed", retryable=False)
-    elif isinstance(exc, (PermissionError, ResourceDenied)):
-        decision = _decision("DENIED", status="denied", retryable=False)
-    elif isinstance(exc, (AgentError, ModelServiceError)) and (
-        type(exc_code := _as_str(getattr(exc, "code", None))) is str and exc_code in STOP_REASONS
-    ):
-        decision = _decision(exc_code, retryable=bool(getattr(exc, "retryable", False)))
-    elif mw_code is not None:
-        decision = _decision(mw_code)
-    elif isinstance(exc, (ConnectionError, httpx.TransportError)):
-        decision = _decision("NETWORK_ERROR", status="failed", retryable=False)
-    elif isinstance(exc, httpx.HTTPStatusError):
-        decision = _decision("MODEL_UNAVAILABLE", status="failed", retryable=False)
-    elif isinstance(exc, QueryError):
-        decision = _decision("SQL_ERROR", status="failed", retryable=True)
-    elif isinstance(exc, RuntimeError):
-        decision = _decision("RUNTIME_ERROR", status="failed", retryable=False)
-    else:
-        decision = _decision("INTERNAL_ERROR", status="failed", retryable=False)
+    decision = classify_exception(exc, stage=stage, middleware_code=mw_code)
 
     if isinstance(notified, dict):
         notified[exc_id] = decision

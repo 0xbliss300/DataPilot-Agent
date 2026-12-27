@@ -316,11 +316,13 @@ class AgentTeam:
                     cache_hits=self.state.cache_hits,
                     stop_reason=self.state.stop_reason,
                 )
-                if self.release_execution and ctx.parent_request_id is None:
-                    with self.span("memory.release", turn=turn):
-                        memory.release(ctx)
-                self.state.seen_failures.clear()
-                self.pipeline.reset()
+                try:
+                    if self.release_execution:
+                        memory.release(ctx, standalone=True, extra=(self.sql.execution,),
+                                       release_span=partial(self.span, "memory.release", turn=turn))
+                finally:
+                    self.state.seen_failures.clear()
+                    self.pipeline.reset()
 
     def _monthly_reply(self, request, plan):
         with self.span("monthly", agent="AgentTeam"):

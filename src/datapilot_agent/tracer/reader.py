@@ -5,8 +5,8 @@ from math import ceil
 from pathlib import Path
 
 from .records import sanitize_span
-from .summary import build_summary
-from .status import ERROR_CODES
+from .summary import build_summary, sum_resources, verification_decisions
+from .status import ERROR_CODES, TraceStage, TraceStatus
 
 
 def read_traces(paths):
@@ -93,6 +93,7 @@ def statistics(summaries):
             "revised_unverified", "warning")
     result = {key: sum(s[key] for s in summaries) for key in keys}
     result["requests"] = len(summaries)
+    result["resources"] = sum_resources(s.get("resources", {}) for s in summaries)
     result["warning_codes"] = dict(Counter(code for s in summaries for code in s["warning_codes"]))
     for key in ("status", "strategy"):
         result[key] = dict(Counter(s[key] or "unknown" for s in summaries))
@@ -274,7 +275,8 @@ def format_show_report(summary, spans):
     # 验证小节：仅在链路中存在风控/复查相关字段或阶段时展示。
     verify_spans = [
         r for r in spans
-        if r.get("stage") in ("policy.decide", "verify.decision", "verify", "probe.execute")
+        if r.get("stage") in (TraceStage.POLICY_DECIDE, TraceStage.VERIFY_DECISION,
+                              TraceStage.VERIFY, TraceStage.PROBE_EXECUTE)
         or r.get("verdict") is not None
         or r.get("risk") is not None
         or r.get("tags")
@@ -285,10 +287,8 @@ def format_show_report(summary, spans):
         or summary.get("verification_completed")
         or summary.get("revised_unverified")
     ):
-        decisions = [r for r in spans if r.get("stage") == "verify.decision"]
-        if not decisions:
-            decisions = [r for r in spans if r.get("stage") == "verify" and r.get("verdict")]
-        risk_spans = [r["risk"] for r in spans if r.get("stage") == "risk.score" and r.get("risk") is not None]
+        decisions = verification_decisions(spans)
+        risk_spans = [r["risk"] for r in spans if r.get("stage") == TraceStage.RISK_SCORE and r.get("risk") is not None]
         if not risk_spans:
             risk_spans = [r["risk"] for r in decisions if r.get("risk") is not None]
         if not risk_spans:
@@ -303,7 +303,10 @@ def format_show_report(summary, spans):
             if r.get(k)
         ]
         # 从 Span 的 candidate_id 变化或 summary 汇总判定是否发生修订 SQL。
-        sql_execs = [r for r in spans if r.get("stage") in ("llm.generate", "sql.execute") and r.get("candidate_id") is not None]
+        sql_execs = [
+            r for r in spans if r.get("stage") in (TraceStage.LLM_GENERATE, TraceStage.SQL_EXECUTE)
+            and r.get("candidate_id") is not None
+        ]
         cand_ids = [r["candidate_id"] for r in sql_execs]
         revised_flag = bool(summary.get("revision_triggered") or any(r.get("previous_candidate_id") is not None for r in spans))
         revised_text = "No"
@@ -404,8 +407,11 @@ def error_report(traces):
     distribution = defaultdict(Counter)
     reports = []
     for summary, rows in traces:
-        failed = summary["status"] in ("failed", "denied")
-        issues = [r for r in rows if r.get("status") in ("failed", "denied", "retry") or r.get("error_code") in ERROR_CODES]
+        failed = summary["status"] in (TraceStatus.FAILED, TraceStatus.DENIED)
+        issues = [
+            r for r in rows if r.get("status") in (TraceStatus.FAILED, TraceStatus.DENIED, TraceStatus.RETRY)
+            or r.get("error_code") in ERROR_CODES
+        ]
         if not (failed or issues or summary["warning"]):
             continue
         outcome = "terminal" if failed else "warning" if summary["warning"] else "recovered"

@@ -399,6 +399,12 @@ conda run -n datapilot-agent python -X utf8 -m unittest tests.test_business_reso
 
 [追踪器](src/datapilot_agent/tracer/tracer.py) 将离线演示和命令行问答两个入口的记录分别追加到 `reports/demo-trace.jsonl` 和 `reports/chat-trace.jsonl`。按 `trace_id` 分组，用 `parent_span_id` 还原父子关系。每次生成记录 `llm.generate`，缓存命中记作 `sql.cache`，不会再产生 `sql.execute`。日志不写入问题、SQL、查询结果和密钥。
 
+`Tracer(max_pending=1000)` 按已完成 Span 数限制内存留存。空间不足时按完成顺序淘汰最早的整条链路，单条链路超限时整条丢弃。`dropped_traces` 和 `dropped_records` 分别累计因此丢弃的链路和 Span。执行缓存由业务根请求管理，根内委派可以复用缓存，业务根结束时释放。
+
+`export()` 使用已配置的导出器，也可显式传入 JSONL 路径或导出器实例。JSONL 按规范化路径确认原始记录与汇总文件的写入，自定义导出器按实例确认。`flush()` 失败后只重试刷新。自定义导出器若完成外部写入后从 `export()` 抛错，需要按 `trace_id` 等稳定标识保证重复提交的幂等性。确认状态的留存期随待导出的链路结束。`release(target)` 导出并逐条释放该目标已确认的链路，`release()` 只清空已完成链路，即使配置了默认导出器。
+
+运行和离线统计共用资源计数口径。编排和追踪共用异常分类，按超时、权限、探针阶段、结构化错误码及已知异常类型归因。统计保留结构化错误码，异常文本不会成为错误码。
+
 ### 离线排查一次请求
 
 在仓库根目录激活 `datapilot-agent` 环境。下面的命令只读取本地日志，无需连接模型和数据库。

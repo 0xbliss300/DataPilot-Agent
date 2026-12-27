@@ -1,11 +1,22 @@
 """请求级统计。只在实际提交候选语句或进入处理函数时增加底层调用数。"""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from time import perf_counter
+from types import MappingProxyType
+
 from .errors import ResourceDenied, ResourceValidationError
+from .types import ResourceType
 
 _active = ContextVar("resource_operation", default=None)
+
+# 只有公开的内置资源标识可以随 Span 导出。请求内统计允许其他资源。
+BUSINESS_DB = "business_db"
+TRACE_RESOURCE_TYPES = MappingProxyType({
+    BUSINESS_DB: ResourceType.SQL,
+    "probe_db": ResourceType.PROBE,
+    "date_tools": ResourceType.TOOL,
+})
 
 
 @dataclass
@@ -20,6 +31,20 @@ class ResourceStats:
     errors: int = 0
     cache_hits: int = 0
     elapsed_ms: float = 0.0
+
+    def add(self, increments):
+        """累计稀疏计数与毫秒耗时。缺失值不增加累计数。"""
+        for field in fields(self):
+            value = increments.get(field.name)
+            if value is not None:
+                setattr(self, field.name, getattr(self, field.name) + value)
+
+
+# 仅把计数与耗时字段作为可导出的统计量，使用同一个字段映射读写 Span。
+TRACE_RESOURCE_FIELDS = MappingProxyType({
+    field.name: ("resource_" + field.name, field.type)
+    for field in fields(ResourceStats) if field.type in (int, float)
+})
 
 
 def driver_call():
@@ -54,12 +79,9 @@ def operation(state, name, event, *, hit=False):
     finally:
         _active.reset(token)
         delta.elapsed_ms = (perf_counter() - started) * 1000
-        event.update(resource_name=name, resource_type={"business_db": "sql", "probe_db": "probe",
-                                                       "date_tools": "tool"}[name])
+        increments = asdict(delta)
         stats = getattr(state, "resource_stats", {})
-        total = stats.setdefault(name, ResourceStats())
-        for field in fields(delta):
-            key = field.name
-            value = getattr(delta, key)
-            setattr(total, key, getattr(total, key) + value)
-            event["resource_" + key] = value
+        stats.setdefault(name, ResourceStats()).add(increments)
+        if name in TRACE_RESOURCE_TYPES:
+            event.update(resource_name=name, resource_type=TRACE_RESOURCE_TYPES[name].value)
+            event.update({span_key: increments[key] for key, (span_key, _) in TRACE_RESOURCE_FIELDS.items()})
