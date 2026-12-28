@@ -97,7 +97,7 @@
 - [`默认单动作流程`](src/datapilot_agent/core/workflow.py) 在 `requires_model = True` 时先执行 `thinking`，再执行 `act`。动作成功时要求 `review` 返回有效的 `AgentReviewInfo`，复核通过后才调用 `finalize`。澄清、不支持、拒绝与失败直接返回，流程本身不重试或写入对话历史。
 - `SQLAnalystAgent` 保留 [`AgentTeam`](src/datapilot_agent/core/team.py) 的有限修复和业务核对，并在成功路径校验复核结果、调用 `finalize`。`MainAgent` 负责入口预检、模型委派和根请求证据确认，`PlannerAgent` 逐项执行并核对月度计划。两类编排入口在运行时拒绝同实例重入，退出时释放入口。
 - 每次 `act` 收到一个 [`AgentRuntime`](src/datapilot_agent/core/agent_runtime.py)，可通过 `runtime.execute_action(self.action, payload)` 执行一次动作并原样返回结果，退出 `act` 后执行入口即失效。框架面向可信同步角色代码，不隔离任意 Python 代码。
-- 接入[通用文本模型](tests/test_non_sql_agent.py)时需声明 `requires_model = True` 与 `response_type`，客户端 `provider`、`model`、`prompt_version` 须与上下文一致，`generate(request, *, timeout)` 接收剩余阶段预算（秒），请求/响应匹配 `request_id`、`model_version`、`source` 且 `finish_reason == "stop"`。
+- 接入通用文本模型时需声明 `requires_model = True` 与 `response_type`，客户端 `provider`、`model`、`prompt_version` 须与上下文一致，`generate(request, *, timeout)` 接收剩余阶段预算（秒），请求/响应匹配 `request_id`、`model_version`、`source` 且 `finish_reason == "stop"`。
 
 以下最小示例展示了本地 [`DateAgent`](src/datapilot_agent/agents/date_agent.py) 的装配与运行（无需建库或配置模型）：
 
@@ -237,16 +237,9 @@ DataPilot-Agent/
 │   ├── init_demo_db.py             # 初始化或增量补全演示 SQLite 数据库
 │   ├── chat.py                     # 单模型命令行单题 / 交互式问答入口
 │   ├── web_chat.py                 # 启动本机网页对话服务（127.0.0.1:7860）
-│   ├── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
-│   ├── day05.py                    # 本机 HTTP 一致性与等预算回放
-│   ├── day05_cases.py              # 固定业务案例与判分预期
-│   ├── day05_reference.py          # 配套 RL 环境离线生成
-│   ├── day051.py                   # 真实模型配对评测和历史错误回放
-│   ├── day051_cases.py             # 36 道业务题与 4 道拒绝题
-│   └── run_eval.py                 # 九组对照评测入口（脚手架）
+│   └── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
 ├── data/                           # 本地 SQLite 演示库目录（自动生成 data/demo.db）
-├── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
-└── tests/                          # 单元测试、契约校验与端到端离线回归测试集
+└── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
 ```
 
 ---
@@ -260,7 +253,7 @@ DataPilot-Agent/
 | **Python 环境** | Python 3.11+（推荐 Conda） | Python 3.11+（推荐 Conda） | Python 3.11+（推荐 Conda） |
 | **硬件依赖** | 仅 CPU，无需 GPU | 需另启本机推理服务（如 `DataPilot-RL` / `vLLM`，通常需 GPU） | 仅 CPU，需可访问 HTTPS 模型接口 |
 | **模型与密钥** | 无需模型权重或 API Key（内置 Mock） | 回环地址推理服务（`127.0.0.1`），无需外部密钥 | OpenAI / Anthropic 兼容 API Key；双模型主模型需支持 `tools` / `tool_calls` |
-| **适用入口** | `scripts/demo.py`、`unittest`、`scripts/trace.py` | `scripts/chat.py`、`scripts/web_chat.py`（本地查询模式） | `scripts/chat.py`、`scripts/web_chat.py`（双模型对话模式） |
+| **适用入口** | `scripts/demo.py`、`scripts/trace.py` | `scripts/chat.py`、`scripts/web_chat.py`（本地查询模式） | `scripts/chat.py`、`scripts/web_chat.py`（双模型对话模式） |
 
 ### 2. 克隆仓库与安装依赖
 
@@ -273,9 +266,8 @@ cd DataPilot-Agent
 conda create -n datapilot-agent python=3.11 -y
 conda activate datapilot-agent
 
-# 3. 安装本项目（如需运行完整测试集，请安装 test 扩展依赖）
+# 3. 安装本项目
 python -m pip install -e .
-python -m pip install -e ".[test]"
 ```
 
 依赖包含 `sqlglot==27.29.0`，用于 SQLite 语法树分析。更新旧环境时重新执行上述安装命令。
@@ -463,26 +455,11 @@ print(session.ask("那 4 月呢？"))
 
 配套的 DataPilot-RL 使用 FastAPI 和 Transformers 提供 Chat Completions。两个本机客户端的地址都以 `/v1` 结尾。配套服务使用 `vllm` 协议入口，原生 `rl` 客户端需要另行提供对应路由。保持旧版 `local` 配置也可正常对话。
 
-在 Agent 环境运行以下命令。需要同级 DataPilot-RL 仓库、CUDA、配套 RL 环境、基座和适配器。脚本会先离线生成，再启动临时回环服务，退出时关闭该进程。
-
-```powershell
-$rlPython = Join-Path (Split-Path $env:CONDA_PREFIX) 'datapilot-rl/python.exe'
-python -X utf8 scripts/day05.py --rl-python $rlPython --adapter artifacts/sft-v3/sft-v3-e2
-```
+本地开发评测使用同级 DataPilot-RL 仓库、CUDA、基座和适配器。下文记录评测方法。测试集、评测脚本和生成的报告仅保存在开发环境，公开仓库的离线演示可通过 `scripts/demo.py` 运行。
 
 五条固定样例在独立的四表训练提示下比较输入 Token、停止原因、SQL 和执行结果。实际执行仍限两表只读库。修复样例注入固定错误反馈。两轮真实问答与八条开发回放使用两表业务提示。八条是两个月份各四种问法，不能据此推断策略收益。H 与 I 从首轮成功且可复查的共同题集各选 30% 向下取整，随机种子 42，批次 I 使用风险排序。单独的两轮链路将阈值设为 0 以验证探针。
 
-默认写入 `reports/serving-parity.jsonl`、`reports/serving-v1/live-trace.jsonl` 和 `reports/serving-v1/summary.json`，复跑可用 `--output` 指定新的报告目录。服务一致性与业务正确率分开统计，双方均失败不计执行一致。
-
-
 ### Day05.1 SQL 生成可靠性
-
-与 Day05 共用本机环境。在新的输出目录运行四组对照，脚本拒绝覆盖已有目录。
-
-```powershell
-$rlPython = Join-Path (Split-Path $env:CONDA_PREFIX) 'datapilot-rl/python.exe'
-python -X utf8 scripts/day051.py --rl-python $rlPython --output reports/day05-1
-```
 
 | 组别 | 两表提示 | 候选编译诊断 | 最多生成次数 |
 | :--- | :--- | :--- | :---: |
@@ -523,7 +500,7 @@ SQL 通过授权预检后，程序分析外连接、重复计数、金额去重�
 
 ### 1. 单月净销售额风险复查与九组对照设计
 
-为避免“SQL 语法正确但业务口径算错”，框架内置基于规则风险打分与隔离内存探针的复查机制（支持通过 `python -X utf8 -m unittest tests.test_verification -v` 离线回归）：
+为避免“SQL 语法正确但业务口径算错”，框架内置基于规则风险打分与隔离内存探针的复查机制：
 
 - **策略 `F`（默认）**：仅修复 SQL 执行错误，不触发额外探针复查。
 - **策略 `H`（随机抽检）**：在线对适用请求按 `30%` 概率抽检；离线对照使用种子 `42` 无放回抽取。
@@ -629,7 +606,16 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 
 ## 运行测试
 
-所有自动化回归测试均使用模拟模型与临时 SQLite 数据库，**无需 API 密钥、GPU 或外部模型服务**。请先安装测试依赖 `python -m pip install -e ".[test]"`，然后在仓库根目录运行：
+公开仓库可通过离线演示和追踪查询检查安装、只读执行与结果渲染，无需模型服务或密钥。
+
+```bash
+python -X utf8 scripts/demo.py
+python -X utf8 scripts/trace.py show --last --format text
+```
+
+<details><summary><b>点击展开：已有本地 tests 目录时运行专项与全量回归</b></summary>
+
+以下命令仅适用于保留本地测试集和配套评测脚本的开发环境。先运行 `python -m pip install -e ".[test]"` 安装测试依赖。
 
 ```bash
 # 语义约束、反例、修订、记忆和评测隔离
@@ -656,6 +642,8 @@ python -X utf8 -m unittest tests.test_resource_registry tests.test_resource_poli
 python -X utf8 -m unittest discover -s tests -v
 ```
 
+</details>
+
 > **契约基线说明**：请求、响应与错误的 JSON Schema 及固定样例保存在本仓库 [`contracts/v1/`](contracts/v1/)（对齐 `DataPilot-RL` 提交 `7b2c243`），无需额外克隆 `DataPilot-RL` 即可完成离线数据类与 Mock 契约校验；线上真实推理服务兼容性仍需另行联调。
 
 ---
@@ -666,7 +654,7 @@ python -X utf8 -m unittest discover -s tests -v
 
 1. 如有本地 `AGENTS.md`，先阅读其中的开发与文档同步约定。
 2. Fork 本仓库并创建特性分支（`git checkout -b feat/your-feature`）。
-3. 完成修改并确保本地全量离线回归测试通过（`python -X utf8 -m unittest discover -s tests -v`）。
+3. 完成修改后运行离线演示，并在 PR 中说明验证范围和结果。
 4. 提交清晰的 Commit 信息并推送到分支，随后发起 Pull Request。
 
 本项目采用 [MIT License](LICENSE) 开源协议。

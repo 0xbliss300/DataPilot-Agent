@@ -37,3 +37,8 @@ logs/
 AGENTS.md
 
 reports/
+
+# Local tests and model evaluation scripts
+/tests/
+/scripts/day05*.py
+/scripts/run_eval.py
