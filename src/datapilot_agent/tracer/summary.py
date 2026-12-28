@@ -27,6 +27,13 @@ class TraceSummary(TypedDict):
     probe_calls: int
     cache_hits: int
     retry_count: int
+    dialect_error_count: int
+    schema_error_count: int
+    precheck_rejection_count: int
+    repair_attempts: int
+    repair_success: bool
+    first_attempt_success: bool
+    final_success: bool
     input_tokens: int | None
     output_tokens: int | None
     total_tokens: int | None
@@ -145,7 +152,20 @@ def build_summary(spans: list[dict]) -> TraceSummary:
         warnings.add("PROBE_ERROR")
     if any(r.get("revised_unverified") is True for r in spans):
         warnings.add("REVISED_UNVERIFIED")
+    # 只数诊断或执行事件，避免 attempt 和 root 重复计入同一错误。
+    checks = calls(TraceStage.SQL_VALIDATE)
+    codes = [r.get("error_code") for r in checks + sql]
+    success = root.get("stop_reason") == "SUCCESS"
+    accepted = [r for r in calls(TraceStage.ATTEMPT) if r.get("status") == "success"
+                and not r.get("error_code")]
     return TraceSummary(
+        dialect_error_count=codes.count("DIALECT_MISMATCH"),
+        schema_error_count=sum(c in {"UNKNOWN_COLUMN", "COLUMN_TABLE_MISMATCH",
+                                     "UNKNOWN_ALIAS", "AMBIGUOUS_COLUMN"} for c in codes),
+        precheck_rejection_count=sum(bool(r.get("error_code")) for r in checks),
+        repair_attempts=retries, repair_success=success and any(r.get("attempt", 0) > 1 for r in accepted),
+        first_attempt_success=success and bool(accepted) and retries == 0,
+        final_success=success and bool(accepted),
         resources=sum_resources(_span_resource_counts(spans)),
         schema_version=root.get("schema_version", "1"),
         trace_id=root.get("trace_id"), conv_id=root.get("conv_id"),

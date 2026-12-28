@@ -28,7 +28,8 @@ class ErrorCategory(StrEnum):
 _GROUPS = {
     ErrorCategory.MODEL.value: "MODEL_MISMATCH MODEL_UNAVAILABLE INVALID_RESPONSE TRUNCATED",
     ErrorCategory.NETWORK.value: "NETWORK_ERROR HTTP_ERROR CONNECTION_ERROR",
-    ErrorCategory.SQL.value: "UNKNOWN_COLUMN SQL_ERROR",
+    ErrorCategory.SQL.value: ("UNKNOWN_COLUMN SQL_ERROR DIALECT_MISMATCH COLUMN_TABLE_MISMATCH "
+                              "UNKNOWN_ALIAS AMBIGUOUS_COLUMN"),
     ErrorCategory.PERMISSION.value: "DENIED TOOL_NOT_ALLOWED",
     ErrorCategory.BUDGET.value: "BUDGET_EXHAUSTED",
     ErrorCategory.TIMEOUT.value: "TIMEOUT",

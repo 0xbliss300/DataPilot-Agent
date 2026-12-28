@@ -29,7 +29,7 @@
   <g font-family="system-ui, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-size="20" fill="#182f4b">
     <text x="202" y="54">ChatSession → Team 解析月份</text>
     <text x="202" y="146">SQLAnalyst 调用客户端生成 SQL</text>
-    <text x="202" y="238">校验响应并检查缓存</text>
+    <text x="202" y="238">校验响应、诊断 SQL 并检查缓存</text>
     <text x="568" y="81" fill="#116651" font-weight="bold">命中缓存</text>
     <text x="568" y="114">复用查询结果</text>
     <text x="568" y="207" fill="#234f9b" font-weight="bold">未命中缓存</text>

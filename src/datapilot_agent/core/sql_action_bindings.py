@@ -32,7 +32,8 @@ def bind_sql_actions(analyst, *, state, span, clock, policy, probe_resource=None
     if sql_policy != analyst.resource_policy:
         raise AgentConfigurationError("SQL 资源授权在流程绑定后变更")
     sql = analyst.action.bind(state=state, span=span, clock=clock, resource_policy=sql_policy)
-    schema = SchemaResource({} if sql_policy is None else sql_policy.allowed_columns)
+    schema = SchemaResource({} if sql_policy is None else sql_policy.allowed_columns,
+                            functions=sql_policy.allowed_functions if sql_policy else ())
     probe = probe_resource
     if probe is not None:
         if sql_policy is None or probe.policy.restrict(sql_policy) != probe.policy:

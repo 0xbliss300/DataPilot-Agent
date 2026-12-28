@@ -30,6 +30,21 @@ class SQLAction:
         bound.resource_policy = resource_policy
         return bound
 
+    def validate(self, context, payload, schema):
+        """只对生成的候选启用。返回可修订失败或 None，权限拒绝由上层统一记录。"""
+        from ..core.sql_feedback import repair_hint
+        from ..core.sql_validation import diagnose
+
+        with self.span("sql.validate", agent="SQLAction", validation_stage="precheck") as event:
+            context.budget.check(self.clock())
+            failure = diagnose(payload.sql, schema, self.resource_policy)
+            context.budget.check(self.clock())
+            if failure:
+                code, function = failure
+                event.update(status="failed", error_code=code)
+                return ActionOutput.failure(code, repair_hint(code, schema, function), retryable=True)
+        return None
+
     def run(self, context: AgentContext, payload: SQLInput) -> ActionOutput[QueryResult]:
         """同步请求内去重。缓存失败结果以防重复生成同一错误时再次查库。"""
         state, span, clock = self.state, self.span, self.clock
@@ -46,6 +61,8 @@ class SQLAction:
         with cm as event:
             context.budget.check(clock() if clock else None)
             event.update(cache_hit=hit, sql_purpose=payload.purpose)
+            if not hit:
+                event["validation_stage"] = "execute"
             if hit:
                 if state:
                     state.cache_hits += 1

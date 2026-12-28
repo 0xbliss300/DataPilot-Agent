@@ -78,7 +78,7 @@ class SQLiteResource:
         caps = ResourcePolicy(timeout_seconds=timeout_seconds, max_rows=max_rows,
                               allowed_tools={"month_offset"} if policy is None else policy.allowed_tools)
         self._policy = caps if policy is None else policy.restrict(caps)
-        self.schema = SchemaResource(self.policy.allowed_columns)
+        self.schema = SchemaResource(self.policy.allowed_columns, functions=self.policy.allowed_functions)
         self.timeout_seconds = self.policy.timeout_seconds
         self.max_rows = self.policy.max_rows
         self.cache_identity = object()

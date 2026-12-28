@@ -65,8 +65,10 @@ class SchemaResource:
         """内置汇总提示与完整销售模板均要求所有业务字段可见。"""
         return self.columns == _columns(SALES.tables)
 
-    def __init__(self, allowed=None):
+    def __init__(self, allowed=None, *, functions=None):
         """按列裁剪。任一端不可见时丢弃关系，不向受限角色发送全库业务规则。"""
+        from .policy import FUNCTIONS
+        self.functions = FUNCTIONS if functions is None else FUNCTIONS.intersection(functions)
         allowed = self.columns if allowed is None else allowed
         tables = []
         for table in SALES.tables:
@@ -111,8 +113,27 @@ class SchemaResource:
 
     def to_prompt(self):
         """扩展描述供显式选择新版提示的调用方使用，保留 v1 回放输入。"""
-        lines = [f"{t.name}.{c.name} {c.dtype} {c.description} {c.unit}".strip()
-                 for t in self.spec.tables for c in t.columns]
-        lines.extend(f"{r.source_table}.{r.source_column} -> {r.target_table}.{r.target_column} "
-                     f"{r.cardinality} {r.description}" for r in self.spec.relations)
-        return "\n".join([*lines, *self.rules])
+        from .dialect import example
+
+        lines = []
+        for table in self.spec.tables:
+            for c in table.columns:
+                key = " 主键" if table.primary_key == c.name else ""
+                lines.append(f"{table.name}.{c.name} {c.dtype}{key} {c.description}{c.unit}")
+        for r in self.spec.relations:
+            lines.append(f"{r.source_table}.{r.source_column} -> {r.target_table}.{r.target_column} "
+                         f"外键 {r.cardinality} {r.description}。")
+        # 基础字段描述已包含单位、日期和关联关系，避免重复描述诱导无关 JOIN。
+        if self.supports_full_sales:
+            lines.append("订单均已支付。仅计算净额时先按订单汇总成功退款，再左连接订单，实付减退款，未退按零。")
+            lines.append("订单数和实付金额只查 orders，不关联退款。")
+        else:
+            lines.extend(self.rules)
+        for name, label in (("to_char", "按月"), ("year", "按年")):
+            expr = example(name, self, self.functions)
+            if expr:
+                lines.append(f"SQLite {label}用 {expr}。")
+        zero = example("nvl", self, self.functions)
+        if zero and self.supports_full_sales:
+            lines.append(f"未退款按零扣除可用 {zero}。")
+        return "\n".join(lines)

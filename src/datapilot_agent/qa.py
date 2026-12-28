@@ -43,6 +43,9 @@ def online_settings(root, **overrides):
         model = ModelConfig(client.provider, client.model, getattr(client, "prompt_version", "sql-v1"),
                             config.model.timeout_seconds)
         config = replace(config, model=model)
+    if (isinstance(client, ChatClient) and client.provider in ("local", "vllm")
+            and config.model.prompt_version == f"sql-{client.provider}-schema-v2"):
+        client = client.with_prompt(config.model.prompt_version)
     if getattr(client, "prompt_version", config.model.prompt_version) != config.model.prompt_version:
         raise ValueError("配置的提示版本与 SQL 客户端不一致")
     return client, config
@@ -62,6 +65,7 @@ class ChatSession:
         request_timeout=None,
         llm_timeout=None,
         prompt_version=None,
+        sql_validation=None,
         clock=None,
         reference_date=None,
         timezone="Asia/Shanghai",
@@ -89,6 +93,12 @@ class ChatSession:
         prompt_version = getattr(client, "prompt_version", "sql-v1") if prompt_version is None else prompt_version
         if getattr(client, "prompt_version", prompt_version) != prompt_version:
             raise ValueError("配置与 SQL 客户端提示版本不一致")
+        # 本机模型默认开启编译诊断。可独立关闭以复现 Day05 基线。
+        if sql_validation is None:
+            sql_validation = prompt_version in ("sql-local-v1", "sql-vllm-v1") or prompt_version.endswith("schema-v2")
+        self.sql_validation = sql_validation
+        if type(self.sql_validation) is not bool:
+            raise ValueError("sql_validation 必须是布尔值")
         self._model = ModelConfig(
             client.provider, client.model, prompt_version, 60.0 if llm_timeout is None else llm_timeout,
         )
@@ -269,7 +279,7 @@ class ChatSession:
             BudgetGuardMiddleware(clock=clock),
             TracingMiddleware(self.tracer),
             workflow_config=SQLWorkflowConfig(
-                clock=clock, emit=emit, policy=self.policy, probe_resource=resources.probe,
+                clock=clock, emit=emit, sql_validation=self.sql_validation, policy=self.policy, probe_resource=resources.probe,
                 item_id=request.request_id if item_id is None else item_id,
                 release_execution=scoped_execution is None, planned=_planned,
             ),

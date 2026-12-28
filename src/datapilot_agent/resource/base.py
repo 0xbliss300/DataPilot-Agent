@@ -57,7 +57,7 @@ def validate_request_schema(request, schema, prompt_version):
     """受限请求的表签名与规则必须由会话授权生成，保留全量 v1 回放兼容。"""
     if not schema.allowed_columns():
         raise QueryDenied("SQL 资源未授权查询字段")
-    if not schema.supports_full_sales and (
+    if (not schema.supports_full_sales or prompt_version.endswith("schema-v2")) and (
         request.schema != schema.tables() or request.rules != schema.prompt_rules(prompt_version)
     ):
         raise ValueError("请求包含未授权的元数据")

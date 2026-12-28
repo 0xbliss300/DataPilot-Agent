@@ -97,7 +97,7 @@
   </g>
   <g transform="translate(900 593)">
     <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">SQLAction</text><text class="note" y="23">查缓存或只读执行 SQLite</text>
+    <text class="name" y="-4">SQLAction</text><text class="note" y="23">候选诊断、缓存与只读执行</text>
   </g>
   <g transform="translate(180 769)">
     <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>

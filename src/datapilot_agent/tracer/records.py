@@ -39,6 +39,7 @@ _ENUM = {
     "stop_reason": STOP_REASONS, "revision_reason": STOP_REASONS, "reason": _REASON,
     "dialect": {"sqlite"}, "strategy": {"F", "H", "I"}, "snapshot": {"A", "B"},
     "run_stage": set("RECEIVED RESOLVE GENERATE EXECUTE VERIFY RENDER WAIT_USER FAILED DONE DENIED".split()),
+    "validation_stage": {"precheck", "execute"},
     "sql_purpose": {"candidate", "reference"},
     "monthly_source": {"model", "fallback"}, "metric": {"net", "paid", "refunds", "orders"},
     "rule": {"NET_SALES", "DUPLICATED_ORDER_AMOUNT", "NET_SALES_MISMATCH"},

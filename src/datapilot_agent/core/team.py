@@ -14,6 +14,7 @@ from .middleware import (
     BudgetGuardMiddleware,
     ContractGuardMiddleware,
     LoopGuardMiddleware,
+    PermissionGuardMiddleware,
     TracingMiddleware,
 )
 from .state import RunState
@@ -66,12 +67,13 @@ class SQLWorkflowConfig:
     item_id: str | int | None = None
     release_execution: bool = False
     planned: BusinessState | None = None
+    sql_validation: bool = False
 
     def __post_init__(self):
         if (not callable(self.clock) or (self.emit is not None and not callable(self.emit))
                 or (self.policy is not None and not isinstance(self.policy, Policy))
                 or (self.probe_resource is not None and not isinstance(self.probe_resource, ProbeResource))
-                or type(self.release_execution) is not bool):
+                or type(self.release_execution) is not bool or type(self.sql_validation) is not bool):
             raise AgentConfigurationError("无效的 SQL 流程配置")
 
 
@@ -82,6 +84,7 @@ class AgentTeam:
         self.context = analyst.context
         self.emit = config.emit
         self.planned = config.planned
+        self.sql_validation = config.sql_validation
         if self.planned is not None and (type(self.planned) is not BusinessState or
                                          not self.context.parent_request_id):
             raise AgentConfigurationError("月度计划仅用于子查询核验")
@@ -129,6 +132,14 @@ class AgentTeam:
             policy=self.policy, probe_resource=self.probe_resource,
         )
 
+        # 调用方可安装更窄的权限守卫。若诊断元数据无法准确代表它，保留原拒绝路径。
+        policy = self.actions.sql.resource_policy
+        self.validate_candidates = self.sql_validation and policy is not None and all(
+            type(guard) is PermissionGuardMiddleware and guard.policy == policy
+            and policy.allowed_tables <= guard.allowed_tables and "sql" in guard.allowed_actions
+            for guard in self.pipeline.middlewares if isinstance(guard, PermissionGuardMiddleware)
+        )
+
     def _run_action(self, action, payload, *, on_denied=None):
         state = self.state
         return self.actions.executor.execute(
@@ -174,6 +185,17 @@ class AgentTeam:
             if sql.observer:
                 sql.observer(payload.sql.strip(), output, False)
 
+        if self.validate_candidates and payload.purpose == "candidate":
+            try:
+                failure = sql.validate(self.context, payload, self.actions.schema)
+            except QueryDenied as exc:
+                on_denied(exc)
+                return ActionOutput.denied(str(exc))
+            if failure:
+                sql.execution.record(self.context, payload, "failed", error_code=failure.error_code)
+                if sql.observer:
+                    sql.observer(payload.sql.strip(), failure, False)
+                return failure
         output = self._run_action(sql, payload, on_denied=on_denied)
         return self._expect_action(output, ActionStatus.SUCCESS, ActionStatus.DENIED, ActionStatus.FAILED)
 

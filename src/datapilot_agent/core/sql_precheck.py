@@ -227,6 +227,11 @@ def precheck_sql(
     max_length: int = 12000,
 ) -> None:
     """对只读 SQLite 查询执行词法与权限预检；未通过时抛出 QueryDenied。"""
+    checked_tokens(sql, allowed_tables=allowed_tables, allowed_functions=allowed_functions, max_length=max_length)
+
+
+def checked_tokens(sql, *, allowed_tables=None, allowed_functions=None, max_length=12000):
+    """按指定表和函数集完成同一预检，返回去除末尾分号的词元用于诊断。"""
     if not isinstance(sql, str) or not sql or len(sql) > max_length:
         raise QueryDenied("仅支持单条只读查询")
 
@@ -324,3 +329,4 @@ def precheck_sql(
             raise QueryDenied("SQL 未获授权或包含多条语句")
 
         i += 1
+    return tokens

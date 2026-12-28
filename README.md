@@ -45,6 +45,7 @@
 
 ## 核心功能
 
+- **SQL 方言与字段诊断**　本机 SQL 模型生成的候选先在无业务数据的 SQLite 内存库中编译。遇到不兼容函数、字段归属错误或别名歧义时，Agent 在当前预算内请求模型修订。权限拒绝立即停止。
 - **受限只读执行与细粒度授权**：会话从 SQL 资源的 `ResourcePolicy` 派生模型可见字段、合成探针和本地工具授权。默认的 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 通过预检和 SQLite 授权回调限制单条只读查询，默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
 - **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
 - **可控 SQL 自修复与风险探针复查**：按预算限制 SQL 生成与修复次数，重复 SQL 触发同一错误即熔断；提供 `F / H / I` 三种复查策略，针对单月净销售额可通过隔离内存[探针](src/datapilot_agent/verification/probe.py)检测拆分退款、同额无退款订单与月末边界等高风险陷阱，发现反例即触发修订。
@@ -198,9 +199,14 @@ DataPilot-Agent/
 │   └── query-flow.svg              # SQL 专家查询、校验与有限重试流程图
 ├── src/datapilot_agent/            # 核心框架源码
 │   ├── core/                       # ConversableAgent、Team 编排、RunState、Context、Middleware 与预算
+│   │   ├── sql_precheck.py        # 单语句、表和函数授权预检
+│   │   ├── sql_validation.py      # SQLite 空库编译与字段归属诊断
+│   │   └── sql_feedback.py        # 生成授权范围内的修订提示
 │   ├── agents/                     # MainAgent、PlannerAgent、SQLAnalystAgent、Clarifier、Verifier、DateAgent 等
 │   ├── action/                     # ActionExecutor、ActionSpec、SQL/Clarify/Verify/Monthly/Render/Tool 动作
 │   ├── resource/                   # 资源协议、注册校验、角色授权与只读执行
+│   │   ├── dialect.py             # SQLite 日期与空值函数建议
+│   │   ├── schema.py              # 授权表列、主键和关联元数据
 │   │   ├── registry.py            # 资源注册与冻结
 │   │   ├── pack.py                # 角色资源访问与子包授权
 │   │   └── session.py             # 会话资源、授权 Schema 与执行上限装配
@@ -215,6 +221,7 @@ DataPilot-Agent/
 │   │   └── sales.py               # 销售指标、日期边界及参考结果核验
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
+│   │   └── sql_prompt.py          # 本机 SQL 提示模板与修订上下文
 │   ├── web.py                      # 本机 HTTP 对话服务与内存会话管理
 │   ├── web_static/                 # 网页对话前端界面、样式与实时步骤流展示
 │   └── qa.py                       # ChatSession 统一会话与单题调用入口
@@ -227,6 +234,8 @@ DataPilot-Agent/
 │   ├── day05.py                    # 本机 HTTP 一致性与等预算回放
 │   ├── day05_cases.py              # 固定业务案例与判分预期
 │   ├── day05_reference.py          # 配套 RL 环境离线生成
+│   ├── day051.py                   # 真实模型配对评测和历史错误回放
+│   ├── day051_cases.py             # 36 道业务题与 4 道拒绝题
 │   └── run_eval.py                 # 九组对照评测入口（脚手架）
 ├── data/                           # 本地 SQLite 演示库目录（自动生成 data/demo.db）
 ├── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
@@ -283,6 +292,8 @@ LLM_PROVIDER=local
 LOCAL_BASE_URL=http://127.0.0.1:8000/v1
 LOCAL_MODEL=sft-v3-e2
 ```
+
+本机 `local` 和 `vllm` 均保留 v1 提示，默认开启候选预检。可在 `.env` 中按客户端选择 `DATAPILOT_PROMPT_VERSION=sql-local-schema-v2` 或 `DATAPILOT_PROMPT_VERSION=sql-vllm-schema-v2`。新版按授权提供类型、主外键和 SQLite 示例，纯订单问题会缩小提示中的表范围。原生 RL 接口不使用这些模板。
 
 - **方式 B：接入远程 SQL 模型**（远程地址须使用 HTTPS，填写 API 根地址如含 `/v1`，客户端自动拼接 `/chat/completions` 或 `/messages`）：
 
@@ -368,6 +379,9 @@ WHERE o.day >= '2025-03-01' AND o.day < '2025-04-01'
 # 单题查询（每次新建独立会话）
 python -X utf8 scripts/chat.py "按月统计订单数和净销售额，单位为元"
 
+# 本机 SQL 服务就绪后可核对 SQLite 按月分组
+python -X utf8 scripts/chat.py "按月统计订单数和实付金额，依次返回月份、订单数、实付金额分，按月份升序。"
+
 # 启用风险复查策略 I 并限制整轮预算 30 秒
 python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "2025年3月的净销售额，单位分"
 
@@ -446,6 +460,30 @@ python -X utf8 scripts/day05.py --rl-python $rlPython --adapter artifacts/sft-v3
 
 默认写入 `reports/serving-parity.jsonl`、`reports/serving-v1/live-trace.jsonl` 和 `reports/serving-v1/summary.json`，复跑可用 `--output` 指定新的报告目录。服务一致性与业务正确率分开统计，双方均失败不计执行一致。
 
+
+### Day05.1 SQL 生成可靠性
+
+与 Day05 共用本机环境。在新的输出目录运行四组对照，脚本拒绝覆盖已有目录。
+
+```powershell
+$rlPython = Join-Path (Split-Path $env:CONDA_PREFIX) 'datapilot-rl/python.exe'
+python -X utf8 scripts/day051.py --rl-python $rlPython --output reports/day05-1
+```
+
+| 组别 | 两表提示 | 候选编译诊断 | 最多生成次数 |
+| :--- | :--- | :--- | :---: |
+| A | v1 | 关闭 | 1 |
+| B | schema-v2 | 关闭 | 1 |
+| C | v1 | 开启 | 3 |
+| D | schema-v2 | 开启 | 3 |
+
+使用 `ChatSession`、三笔合成订单、两笔退款、策略 F 和贪心解码。A/C、B/D 各共享一次真实首轮生成，后续修订重新调用模型。通过 SDK 的 `ChatSession(..., sql_validation=False)` 可复现旧检查路径。生产默认最多生成两次。A/C 与 B/D 的差异包含诊断和重试两项影响。
+
+- `manifest.json` 记录 RL 模型和训练模板，实际业务提示版本见 `cases.jsonl`。金额单位为分，按有序行和列数核对，空行集、NULL 与零分别判分。4 道权限题要求零模型调用、零查库，单独统计。
+- `summary.json` 汇总首次与最终正确题数、错误类别和用量。首轮诊断取同一候选在增强组的分类。`real_calls` 只数实际推理，Token 包含回放首轮。`elapsed_ms` 为本组实耗，`paired_ms` 在回放时补入真实首轮推理时间。两条历史 SQL 只用于独立回放，错误反馈由 Agent 生成，修订调用真实服务。
+- 空库 `EXPLAIN` 按可信表结构解析列、别名和 CTE，兼容性诊断只识别有限函数。通过后仍执行原有只读授权检查。不会自动改写 SQL。编译通过的查询仍可能出现连接重复或业务口径错误。
+
+### 业务结果核验
 
 单月订单数、实付金额、退款金额、净销售额和月度计划会检查指标、日期区间和分组粒度。命中内置模板可省去额外查库。其他可核验的写法通过同一授权、预算和缓存执行参考查询，额外访问计入 `sql_calls`，复用计入 `cache_hits`。发现冲突后在原有尝试预算内修订，重复错误触发熔断。
 
@@ -542,6 +580,7 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 <details>
 <summary><b>点击展开：追踪字段规范、统计口径与 Tracer 留存/导出机制</b></summary>
 
+- **SQL 诊断**　`sql.validate` 记录预检，`sql.execute` 记录业务资源调用。`dialect_error_count`、`schema_error_count`、`precheck_rejection_count` 按事件统计。`repair_attempts` 按实际修订次数统计。`first_attempt_success`、`repair_success` 和 `final_success` 表示流程通过情况，业务正确率由评测端独立判定。
 - **标识与提示版本**：`conv_id` 标识会话、`root_request_id` 标识用户提问、`parent_request_id` 指向直接委派方，`request_id` 区分主模型、规划与各 SQL 子任务，`candidate_id` 区分同一 SQL 任务的修订候选。主模型、规划与本机 SQL 默认分别使用 `main-v1`、`planner-v1`、`sql-local-v1`；HTTP 返回模型标识与请求不符会终止，未返回标识记录 `model_verified=false`。
 - **关键指标口径**：
   - **耗时**：`end_to_end_ms` 包含排队时间，`self_ms` 扣除直接子阶段时间；离线 Mock 耗时不代表真实服务表现。
@@ -559,7 +598,7 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 所有自动化回归测试均使用模拟模型与临时 SQLite 数据库，**无需 API 密钥、GPU 或外部模型服务**。请先安装测试依赖 `python -m pip install -e ".[test]"`，然后在仓库根目录运行：
 
 ```bash
-python -X utf8 -m unittest tests.test_day05 tests.test_llm_clients tests.test_local -v
+python -X utf8 -m unittest tests.test_sql_reliability tests.test_day05 tests.test_llm_clients tests.test_local -v
 
 # 跨组件最终验收，覆盖真实临时 SQLite 与模拟模型
 python -X utf8 -m unittest tests.test_final_acceptance -v

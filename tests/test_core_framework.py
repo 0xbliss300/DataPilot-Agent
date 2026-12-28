@@ -530,7 +530,8 @@ class TestMainAgentTraceAndSharedDeadlineP0(SessionCase):
         turn1 = chats.ask("", "机密营收问题：查订单数和总实付", True)
         self.assertEqual(turn1["main_calls"], 2)
         self.assertEqual(turn1["calls"], 3)
-        self.assertEqual(turn1["executions"], 3)
+        # 首次生成的未知列在内存库编译阶段拦截，只有两条有效 SQL 访问业务库。
+        self.assertEqual(turn1["executions"], 2)
         self.assertIn("220 元", turn1["reply"])
 
         session, _ = chats.sessions[turn1["session"]]
@@ -545,7 +546,10 @@ class TestMainAgentTraceAndSharedDeadlineP0(SessionCase):
         self.assertEqual(root1["main_calls"], 2)
         self.assertEqual(root1["tool_calls"], 2)
         self.assertEqual(root1["llm_calls"], 3)
-        self.assertEqual(root1["sql_calls"], 3)
+        self.assertEqual(root1["sql_calls"], 2)
+        checks = [s for s in turn1_spans if s["stage"] == "sql.validate"]
+        self.assertEqual([s.get("error_code") for s in checks], ["UNKNOWN_COLUMN", None, None])
+        self.assertEqual(session.tracer.summaries[-1]["schema_error_count"], 1)
         self.assertEqual(root1["stop_reason"], "SUCCESS")
 
         # 所有 Span 同属一个 trace_id，且父子关系完整闭合。

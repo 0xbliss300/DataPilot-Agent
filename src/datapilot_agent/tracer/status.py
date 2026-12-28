@@ -43,6 +43,7 @@ class TraceStage(StrEnum):
     MONTHLY_VERIFY = "monthly.verify"
     ATTEMPT = "attempt"
     LLM_GENERATE = "llm.generate"
+    SQL_VALIDATE = "sql.validate"
     SQL_EXECUTE = "sql.execute"
     SQL_CACHE = "sql.cache"
     VERIFY = "verify"

@@ -33,7 +33,8 @@ class SessionResources:
     def schema(self) -> SchemaResource:
         schema = self.analyst.get(SchemaResource.info.name, ResourceType.SCHEMA)
         columns = {} if self.policy is None else self.policy.allowed_columns
-        if (schema.allowed_columns() != columns
+        if (schema.functions != (self.policy.allowed_functions if self.policy else frozenset())
+                or schema.allowed_columns() != columns
                 or schema.describe() != self.schema_spec or schema.rules != self.schema_spec.rules):
             raise QueryDenied("会话元数据授权已变更，请重新绑定会话资源")
         return schema
@@ -64,7 +65,8 @@ def bind_session_resources(resource: SQLResource, execution: ExecutionConfig) ->
     policy = resolve_sql_policy(resource)
     registry = ResourceRegistry()
     registry.register(resource)
-    schema = SchemaResource({} if policy is None else policy.allowed_columns)
+    schema = SchemaResource({} if policy is None else policy.allowed_columns,
+                            functions=policy.allowed_functions if policy else ())
     registry.register(schema)
     if policy is not None:
         execution = replace(execution, sql_timeout=min(execution.sql_timeout, policy.timeout_seconds),

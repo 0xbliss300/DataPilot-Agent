@@ -61,7 +61,7 @@ def format_tree(spans):
             "candidate_id", "previous_candidate_id", "snapshot_index", "snapshot", "selected",
             "provider", "model_version", "prompt_version", "model_verified", "input_tokens",
             "output_tokens", "executed", "risk", "risk_threshold", "tags", "strategy", "triggered",
-            "verdict", "error_code", "revised_unverified", "reason", "revision_reason", "rule",
+            "verdict", "error_code", "validation_stage", "revised_unverified", "reason", "revision_reason", "rule",
             "monthly_source", "warning_codes")
     stack = [(root, 0) for root in children.pop(None, [])]
     while stack:
