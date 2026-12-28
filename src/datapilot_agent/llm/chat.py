@@ -61,7 +61,7 @@ class ChatClient(ModelIdentity):
         """复制本机客户端，避免更改已绑定会话的模板。"""
         from copy import copy
         if self.provider not in ("local", "vllm") or version not in (
-                f"sql-{self.provider}-v1", f"sql-{self.provider}-schema-v2"):
+                f"sql-{self.provider}-v1", f"sql-{self.provider}-schema-v2", f"sql-{self.provider}-semantic-v3"):
             raise ValueError("不支持的本机提示版本")
         client = copy(self)
         ModelIdentity.__init__(client)

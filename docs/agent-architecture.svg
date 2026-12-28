@@ -105,7 +105,7 @@
   </g>
   <g transform="translate(540 769)">
     <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">VerifierAgent</text><text class="note" y="23">比对候选与固定查询结果</text>
+    <text class="name" y="-4">VerifierAgent</text><text class="note" y="23">参考核对与隔离探针</text>
   </g>
   <g transform="translate(900 769)">
     <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>

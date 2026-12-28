@@ -68,11 +68,13 @@ class SQLWorkflowConfig:
     release_execution: bool = False
     planned: BusinessState | None = None
     sql_validation: bool = False
+    semantic_validation: bool = False
 
     def __post_init__(self):
         if (not callable(self.clock) or (self.emit is not None and not callable(self.emit))
                 or (self.policy is not None and not isinstance(self.policy, Policy))
                 or (self.probe_resource is not None and not isinstance(self.probe_resource, ProbeResource))
+                or type(self.semantic_validation) is not bool
                 or type(self.release_execution) is not bool or type(self.sql_validation) is not bool):
             raise AgentConfigurationError("无效的 SQL 流程配置")
 
@@ -84,7 +86,8 @@ class AgentTeam:
         self.context = analyst.context
         self.emit = config.emit
         self.planned = config.planned
-        self.sql_validation = config.sql_validation
+        self.sql_validation = config.sql_validation or config.semantic_validation
+        self.semantic_validation = config.semantic_validation
         if self.planned is not None and (type(self.planned) is not BusinessState or
                                          not self.context.parent_request_id):
             raise AgentConfigurationError("月度计划仅用于子查询核验")
@@ -196,6 +199,12 @@ class AgentTeam:
                 if sql.observer:
                     sql.observer(payload.sql.strip(), failure, False)
                 return failure
+            if self.state.semantic_spec:
+                from ..verification.sql_analysis import analyze
+                with self.span("semantic.analyze", agent="VerifierAgent") as event:
+                    self.state.analysis = analyze(payload.sql, self.state.semantic_spec)
+                    event.update(risk=self.state.analysis.score, semantic_risks=self.state.analysis.risks)
+                self._check_budget()
         output = self._run_action(sql, payload, on_denied=on_denied)
         return self._expect_action(output, ActionStatus.SUCCESS, ActionStatus.DENIED, ActionStatus.FAILED)
 
@@ -282,7 +291,8 @@ class AgentTeam:
                 self._check_budget()
                 memory.cancel_pending(ctx)
         elif self.state.stop_reason == "SUCCESS":
-            preserve_topic = plan.state is None and self.actions.schema.supports_full_sales
+            preserve_topic = (plan.state is None and self.actions.schema.supports_full_sales
+                              and (not self.semantic_validation or self.state.evidence_verified))
             # 旧主题只保存用户原文模板，不将未核验的数值当成结构化业务条件。
             memory.confirm_result(
                 ctx, plan.state, status=self.state.stop_reason,
@@ -374,8 +384,10 @@ class AgentTeam:
                 root.update(
                     sql_precheck_denied=self.sql_precheck_denied,
                     run_stage=self.state.stage,
-                    warning=bool(self.state.decision and self.state.decision.verdict == "error"),
+                    warning=bool((self.state.decision and self.state.decision.verdict == "error")
+                                 or self.state.semantic_status in ("UNVERIFIED", "NOT_APPLICABLE")),
                     revised_unverified=bool(self.state.stop_reason == "SUCCESS" and self.state.decision
+                                            and not (self.semantic_validation and self.state.evidence_verified)
                                             and self.state.decision.verdict == "revise"),
                     monthly_source=self.state.monthly_source,
                     probe_calls=self.state.probe_calls,
@@ -476,12 +488,74 @@ class AgentTeam:
         output = self.execute_sql(SQLInput(sql, self.state.candidate_id, "reference"))
         return self._expect_action(output, ActionStatus.SUCCESS).data
 
+    def _prepare_semantics(self, request):
+        """每个 SQL 子任务只解析一次，后续修订沿用相同约束。"""
+        v3 = self.context.prompt_version.endswith("semantic-v3")
+        if not (v3 or self.semantic_validation) or not self.validate_candidates:
+            return request
+        with self.span("semantic.resolve", agent="ClarifierAgent") as event:
+            schema = self.actions.schema
+            spec = ClarifierAgent.semantics(request.question, self.state.business_state or self.planned, schema)
+            event["eligible"] = spec is not None
+            if self.semantic_validation and spec:
+                # 若策略禁用了参考表达式依赖的函数，不扩大授权，也不为合法候选强制发起越权查询。
+                from ..verification.reference import reference_sql
+                from .sql_precheck import precheck_sql
+                try:
+                    precheck_sql(reference_sql(spec), allowed_tables=schema.columns, allowed_functions=schema.functions)
+                except QueryDenied:
+                    event["eligible"] = False
+                else:
+                    self.state.semantic_spec = spec
+            if not v3 or not schema.supports_full_sales:
+                return request
+            from ..llm.sql_prompt import semantic_rules
+
+            return replace(request, rules=semantic_rules(spec, schema))
+
+    def _semantic_review(self, request, sql, result, review):
+        """合并合成反例和业务库证据。每个修订候选都需要重新核验。"""
+        from ..verification.semantic_validator import SemanticDecision, conflict
+
+        state = self.state
+        state.stage = "VERIFY"
+        state.evidence_verified = False
+        warnings = ()
+        if not state.semantic_spec:
+            decision = SemanticDecision("NOT_APPLICABLE")
+        else:
+            fresh = state.decision is None
+            review, warnings, hint = self._verify_candidate(request, sql, result, review)
+            if not review.approved:
+                decision = conflict(review.code)
+            elif fresh and state.decision and state.decision.verdict == "error":
+                decision = SemanticDecision("VERIFICATION_ERROR", "PROBE_ERROR")
+            else:
+                decision = VerifierAgent.validate(
+                    state, sql, result, self._period_reference, self.span,
+                    probed=bool(fresh and state.decision and state.decision.verdict == "pass"),
+                )
+        with self.span("semantic.decision", agent="VerifierAgent") as event:
+            state.semantic_status = decision.verdict
+            state.evidence_verified = decision.verdict == "VERIFIED"
+            event.update(semantic_status=decision.verdict, evidence=decision.confidence,
+                         approved=state.evidence_verified, error_code=decision.code or None)
+            if decision.verdict == "MISMATCH":
+                event["status"] = "failed"
+                return AgentReviewInfo(False, decision.code), warnings, decision.hint
+            if not state.evidence_verified:
+                warnings = (UNVERIFIED, *warnings)
+        return review, warnings, ""
+
     def _generate(self, request, *, raw=False):
         """每轮复核候选结果；月度核对可单独取得原始 QueryResult。"""
         agent, state = self.agent, self.state
+        if not raw:
+            request = self._prepare_semantics(request)
         loop_guard = self.loop_guard
         while True:
             self._check_budget()
+            state.semantic_status = ""
             state.attempt = request.attempt
             state.candidate_id = f"{self.context.request_id}#a{request.attempt}"
             state.stage = "GENERATE"
@@ -507,10 +581,13 @@ class AgentTeam:
                             check.update(status="failed", error_code=review.code)
                     if review.approved and raw:
                         return output.data
-                    review, warnings, hint = self._verify_candidate(request, candidate_sql, output.data, review)
+                    if self.semantic_validation and review.approved:
+                        review, warnings, hint = self._semantic_review(request, candidate_sql, output.data, review)
+                    else:
+                        review, warnings, hint = self._verify_candidate(request, candidate_sql, output.data, review)
                     business = state.business_state
                     target = business or self.planned
-                    if review.approved and target and target.target:
+                    if review.approved and not self.semantic_validation and target and target.target:
                         state.stage = "VERIFY"
                         with self.span("review", agent="VerifierAgent") as event:
                             verified = verify_period(target, candidate_sql, output.data, self._period_reference)

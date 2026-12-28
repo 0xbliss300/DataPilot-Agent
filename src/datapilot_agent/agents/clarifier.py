@@ -8,6 +8,12 @@ class ClarifierAgent:
     denied = staticmethod(is_denied_question)
 
     @staticmethod
+    def semantics(question, business, schema):
+        """受限角色不扩展元数据，避免提示或验证查询跨越授权范围。"""
+        from ..verification.semantic_spec import resolve_spec
+        return resolve_spec(question, business) if schema.supports_full_sales else None
+
+    @staticmethod
     def record_resolution(outcome, event, merge_span):
         """记录澄清状态和条件来源字段，避免采集业务值。"""
         event["status"] = outcome.status.value

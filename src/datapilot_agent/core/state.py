@@ -1,6 +1,11 @@
 """单次请求可变运行状态。严禁跨题复用。"""
 from dataclasses import dataclass, field
 from ..memory.types import BusinessState
+from ..verification.semantic_spec import SemanticSpec
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..verification.sql_analysis import Analysis
 from ..resource.stats import ResourceStats
 from ..action.results import ReviewDecision
 
@@ -21,6 +26,9 @@ class RunState:
     stop_reason: str = ""
     monthly_source: str = ""
     evidence_verified: bool = False
+    semantic_spec: SemanticSpec | None = None
+    analysis: "Analysis | None" = None
+    semantic_status: str = ""
     business_state: BusinessState | None = None
     # 团队运行期间引用执行记忆中的本请求集合，由循环熔断中间件写入。
     seen_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)

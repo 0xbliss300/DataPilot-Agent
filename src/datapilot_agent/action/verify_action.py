@@ -7,6 +7,8 @@ from .payloads import VerifyInput
 from .results import ReviewDecision
 from ..core.context import AgentContext
 from ..verification import probe
+from ..resource.errors import QueryDenied
+from ..core.sql_feedback import semantic_hint
 from ..verification.risk import Risk, score
 
 
@@ -27,10 +29,19 @@ class VerifyAction:
             return span(stage, agent="VerifierAgent") if span else nullcontext({})
 
         with trace("risk.score") as event:
+            spec = state.semantic_spec
             risk = score(sql)
+            if spec and state.analysis:
+                # 退款分组、边界和指定订单空值容易在小样本上偶然答对。
+                sensitive = (spec.metric in ("净销售额", "退款次数", "退款订单数") or
+                             spec.order_id is not None or spec.period and spec.period.start.day != 1)
+                risk = Risk(max(risk.value, state.analysis.score, .5 if sensitive else 0.), risk.tags)
             event.update(risk=risk.value, tags=risk.tags)
         with trace("policy.decide") as event:
-            start, reason = probe.applicability(request, result)
+            if spec:
+                start, reason = True, None
+            else:
+                start, reason = probe.applicability(request, result)
             event.update(strategy=policy.strategy, eligible=bool(start), triggered=False,
                          selected=False, risk_threshold=policy.threshold,
                          probe_budget_ratio=policy.ratio, seed=policy.config.seed)
@@ -45,8 +56,9 @@ class VerifyAction:
             if not triggered:
                 return ActionOutput.success(ReviewDecision("skipped", risk))
         try:
-            code = probe.check(sql, start, state, span=span, context=context, clock=clock, resource=self.resource)
-        except TimeoutError:
+            code = probe.check(sql, start, state, span=span, context=context, clock=clock, resource=self.resource,
+                               **(dict(spec=spec, analysis=state.analysis) if spec else {}))
+        except (TimeoutError, QueryDenied):
             raise
         except (sqlite3.Error, ValueError, OverflowError):
             return ActionOutput.failure(
@@ -54,6 +66,8 @@ class VerifyAction:
             )
         if code in ("pass", "not_applicable"):
             return ActionOutput.success(ReviewDecision(code, risk))
+        if spec:
+            return ActionOutput.success(ReviewDecision("revise", risk, code, semantic_hint(code)))
         hint = ("请先按订单汇总退款，避免重复累计实付金额" if code == "DUPLICATED_ORDER_AMOUNT"
                 else "请核对下单月半开区间，保留无退款订单，每单实付只计一次并扣除全部退款")
         return ActionOutput.success(ReviewDecision("revise", risk, code, hint))

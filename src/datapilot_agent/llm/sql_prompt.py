@@ -3,11 +3,51 @@ import json
 import re
 
 
+_SUFFIX = "指标约束："
+
+
+def semantic_rules(spec, schema):
+    """只给必要的指标表达式和分组约束。未知问题返回已有的表字段提示。"""
+    from ..verification.metrics import METRICS
+
+    if spec is None:
+        return schema.prompt_rules("schema-v2")
+    metric = METRICS[spec.metric]
+    rules = list(schema.rules)
+    if spec.metric == "净销售额" and {"sum", "coalesce"} <= schema.functions:
+        hint = "先按 order_id 分组退款，SUM(cents) AS amount，汇总表 r 左连接到 orders o。"
+        if spec.dimension == "订单编号":
+            hint += f"逐单净额用 {metric.per_order}。"
+        else:
+            hint += f"总净额用 {metric.expression}。"
+        rules.append(_SUFFIX + hint)
+    elif spec.metric == "退款次数" and spec.dimension == "订单编号" and "count" in schema.functions:
+        hint = f"orders o 左连接 refunds r，按 o.id 分组，退款次数用 {metric.expression}。"
+        if spec.sort:
+            hint += "按 o.id " + ("降序" if spec.sort == "DESC" else "升序") + "排序。"
+        rules.append(_SUFFIX + hint)
+    else:
+        rules.extend(spec.instructions())
+    if spec.dimension == "月份":
+        rules.extend(r for r in schema.prompt_rules("schema-v2") if r.startswith("SQLite 按月"))
+    return rules
+
+
 def build_prompt(request, version):
     """仅拼接授权元数据和既有修订契约，不引入预期结果。"""
     lines = ["只输出一条完整的 SQLite 查询，不加说明或代码围栏。"]
     question = request.question
-    if version.endswith("schema-v2"):
+    v3 = version.endswith("semantic-v3")
+    # 未覆盖的意图回退到 v2 的字段裁剪，避免臆造指标定义。
+    fallback = v3 and any(r.startswith(("orders.", "refunds.")) for r in request.rules)
+    if v3 and not fallback:
+        lines.extend(request.schema)
+        for rule in request.rules:
+            if rule.startswith((_SUFFIX, "SQLite 按")):
+                question += " " + rule.removeprefix(_SUFFIX)
+            else:
+                lines.append(rule)
+    elif fallback or version.endswith("schema-v2"):
         # 只对明确的订单查询缩小模型可见范围。保留权限校验时的完整授权快照。
         order_only = (any(t.startswith("orders(") for t in request.schema)
                       and re.search(r"订单|下单|实付|orders|paid_cents", question, re.I)

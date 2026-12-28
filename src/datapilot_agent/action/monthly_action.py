@@ -7,15 +7,11 @@ from .base import ActionOutput
 from .payloads import MonthlyInput
 from .results import MonthlyResult, QueryResult
 from ..core.context import AgentContext
+from ..verification.metrics import METRICS
 
-
-# 可信表达式同时驱动提示、参考查询和列名。订单数和实付无需读取退款。
-_METRICS = {
-    "净销售额": ("SUM(o.paid_cents-COALESCE(r.amount,0))", "净销售额分"),
-    "退款金额": ("SUM(COALESCE(r.amount,0))", "退款金额分"),
-    "实付金额": ("SUM(o.paid_cents)", "实付金额分"),
-    "订单数": ("COUNT(*)", "订单数（笔）"),
-}
+# 月度入口仍只开放原四项，表达式与单题验证共用同一来源。
+_METRICS = {key: (METRICS[key].expression, METRICS[key].label)
+            for key in ("净销售额", "退款金额", "实付金额", "订单数")}
 
 
 def _columns(target, baseline, unit, metric):

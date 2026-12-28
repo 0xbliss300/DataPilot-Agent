@@ -48,6 +48,7 @@
 - **SQL 方言与字段诊断**　本机 SQL 模型生成的候选先在无业务数据的 SQLite 内存库中编译。遇到不兼容函数、字段归属错误或别名歧义时，Agent 在当前预算内请求模型修订。权限拒绝立即停止。
 - **受限只读执行与细粒度授权**：会话从 SQL 资源的 `ResourcePolicy` 派生模型可见字段、合成探针和本地工具授权。默认的 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 通过预检和 SQLite 授权回调限制单条只读查询，默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
 - **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
+- **可选业务语义核验**：本机 `semantic-v3` 支持六项销售指标。程序解析时间、统计粒度、排序与空值约定，使用受控参考查询和可选的隔离反例检查候选。证据不足时提示用户并保留已确认的会话主题。
 - **可控 SQL 自修复与风险探针复查**：按预算限制 SQL 生成与修复次数，重复 SQL 触发同一错误即熔断；提供 `F / H / I` 三种复查策略，针对单月净销售额可通过隔离内存[探针](src/datapilot_agent/verification/probe.py)检测拆分退款、同额无退款订单与月末边界等高风险陷阱，发现反例即触发修订。
 - **三层会话记忆与自然追问**：按会话隔离对话轮次与业务条件，按根请求管理 SQL 结果和失败集。澄清读取已确认条件，主模型依据本轮成功委派核对用户指定的业务范围，根请求成功后统一确认。
 - **统一中间件守卫与全链路预算**：通过 [`MiddlewarePipeline`](src/datapilot_agent/core/middleware.py) 与 [`sql_guards`](src/datapilot_agent/core/sql_guards.py) 统一处理动作权限、工具/SQL 预算、循环熔断、模型契约校验与端到端单调时钟截止时间，并绑定数据快照与授权版本。
@@ -83,7 +84,7 @@
 | **明确问题** | [`ClarifyAction`](src/datapilot_agent/action/clarify_action.py) | 读取会话业务快照，识别越权请求与缺失条件，按已确认条件补全简短追问 |
 | **生成 SQL** | [`SQLAnalystAgent`](src/datapilot_agent/agents/sql_analyst.py) | 将问题、授权 Schema 与业务口径提交模型；中间件校验请求编号、模型版本与终态，拦截空 SQL 与截断响应 |
 | **执行查询** | [`SQLAction`](src/datapilot_agent/action/sql_action.py) | 由 `ExecutionMemory` 按资源身份查询缓存。未命中时调用授权 SQL 资源并传入生效的超时和行数上限 |
-| **单月复查** | [`VerifyAction`](src/datapilot_agent/action/verify_action.py) | 按复查策略筛选高风险单月净销售额候选，在同一授权上限内使用隔离内存合成数据探针，反例可触发修订 |
+| **业务复查** | [`VerifyAction`](src/datapilot_agent/action/verify_action.py) | VerifierAgent 复用 SQLAction 核对参考结果。策略可增加隔离探针，默认路径支持单月净销售额，v3 扩展到六项指标 |
 | **两月核对** | [`MonthlyAction`](src/datapilot_agent/action/monthly_action.py) | 比对模型候选与固定参考口径，以整数分核对月份、列数与变化幅度，不一致或耗尽修复预算时回退参考结果 |
 | **返回结果** | [`RenderAction`](src/datapilot_agent/action/render_action.py) | 统一输出 Markdown 表格、对比摘要与探针警告，合法空结果正常返回 |
 
@@ -217,7 +218,13 @@ DataPilot-Agent/
 │   │   ├── evidence.py            # 本轮委派证据与根问题业务范围核对
 │   │   ├── execution_memory.py    # 根请求 SQL 结果、候选状态与失败集
 │   │   └── session_memory.py      # 三层记忆聚合与根请求释放
-│   ├── verification/               # 单月净销售额风险打分（risk）、策略筛选（policy）与内存探针（probe）
+│   ├── verification/               # 风险评估、复查策略与隔离探针
+│   │   ├── metrics.py              # 六项销售指标与计量单位
+│   │   ├── semantic_spec.py        # 单次查询的口径和时间约束
+│   │   ├── sql_analysis.py         # SQLite AST 风险识别
+│   │   ├── reference.py            # 受控参考 SQL 构建
+│   │   ├── semantic_validator.py   # 完整结果比对与证据分级
+│   │   └── semantic_probe.py       # 双快照构造和独立预期计算
 │   │   └── sales.py               # 销售指标、日期边界及参考结果核验
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
@@ -271,6 +278,8 @@ python -m pip install -e .
 python -m pip install -e ".[test]"
 ```
 
+依赖包含 `sqlglot==27.29.0`，用于 SQLite 语法树分析。更新旧环境时重新执行上述安装命令。
+
 ### 3. 环境变量与模型接入配置
 
 运行在线命令行或网页对话前，在仓库根目录复制模板并按需填写 `.env`（**系统环境变量优先级高于 `.env`**，密钥仅保留在本机，切勿提交到仓库）：
@@ -294,6 +303,8 @@ LOCAL_MODEL=sft-v3-e2
 ```
 
 本机 `local` 和 `vllm` 均保留 v1 提示，默认开启候选预检。可在 `.env` 中按客户端选择 `DATAPILOT_PROMPT_VERSION=sql-local-schema-v2` 或 `DATAPILOT_PROMPT_VERSION=sql-vllm-schema-v2`。新版按授权提供类型、主外键和 SQLite 示例，纯订单问题会缩小提示中的表范围。原生 RL 接口不使用这些模板。
+
+显式选择 `DATAPILOT_PROMPT_VERSION=sql-local-semantic-v3` 或 `sql-vllm-semantic-v3` 可同时启用语义提示、候选预检和业务核验。SDK 可传 `semantic_validation=False` 仅关闭新增核验以便对照。策略 F 关闭合成探针，仍保留参考核对。
 
 - **方式 B：接入远程 SQL 模型**（远程地址须使用 HTTPS，填写 API 根地址如含 `/v1`，客户端自动拼接 `/chat/completions` 或 `/messages`）：
 
@@ -384,6 +395,9 @@ python -X utf8 scripts/chat.py "按月统计订单数和实付金额，依次返
 
 # 启用风险复查策略 I 并限制整轮预算 30 秒
 python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "2025年3月的净销售额，单位分"
+
+# 在 .env 选用与服务匹配的 semantic-v3 后核对一对多退款
+python -X utf8 scripts/chat.py --strategy I "按订单编号升序返回每个订单的编号和退款次数，包含零次。"
 
 # 进入多轮交互会话（支持上下文追问与 /reset 重置）
 python -X utf8 scripts/chat.py
@@ -483,6 +497,24 @@ python -X utf8 scripts/day051.py --rl-python $rlPython --output reports/day05-1
 - `summary.json` 汇总首次与最终正确题数、错误类别和用量。首轮诊断取同一候选在增强组的分类。`real_calls` 只数实际推理，Token 包含回放首轮。`elapsed_ms` 为本组实耗，`paired_ms` 在回放时补入真实首轮推理时间。两条历史 SQL 只用于独立回放，错误反馈由 Agent 生成，修订调用真实服务。
 - 空库 `EXPLAIN` 按可信表结构解析列、别名和 CTE，兼容性诊断只识别有限函数。通过后仍执行原有只读授权检查。不会自动改写 SQL。编译通过的查询仍可能出现连接重复或业务口径错误。
 
+### Day05.2 SQL 业务语义正确性
+
+内置订单数、实付金额、退款金额、净销售额、退款次数和退款订单数。金额按整数分计算，日期按下单日解析成左闭右开区间。逐单净额先汇总同一订单的退款，未退款订单扣零。统计退款次数时只计匹配的退款行。未知过滤条件、复杂多指标查询或授权不足时不强行套用参考口径。
+
+SQL 通过授权预检后，程序分析外连接、重复计数、金额去重和日期边界等风险。风险本身不触发修订。核验优先识别可信模板，其余受支持查询用 SQLAction 比对列数、重复行、显式顺序、整数、NULL 和空集。策略 I 对达到阈值的候选额外执行两个合成快照，每个子任务最多一次双快照机会。修订仍按原预算重新核验，参考答案不会替换普通查询的模型输出。
+
+以下为本地评测设计，评测脚本和数据仅保存在开发环境。
+
+| 组别 | 提示 | 新增语义核验 | 隔离探针 |
+| :--- | :--- | :--- | :--- |
+| A | v1 | 关闭 | F |
+| B | schema-v2 | 关闭 | F |
+| C | semantic-v3 | 关闭 | F |
+| D | semantic-v3 | 开启 | F |
+| E | semantic-v3 | 开启 | I，阈值 0.5 |
+
+五组均启用候选预检，保留已有业务检查，每轮最多生成三次。C/D/E 仅复用相同提示的真实首轮，修订实时推理。独立判分保留原题 36 道、新增开发题 30 道和留出题 34 道。10 道拒绝题单独计分。最终正确要求原库结果匹配，多快照正确另要求同一候选在四个变体上均匹配。追问计入上文成本，未确认的上文不能计为答对。对照耗时补回共享推理耗时，不能用作并发服务延迟。标注回放独立统计可执行错误的检出与正确写法的误报。
+
 ### 业务结果核验
 
 单月订单数、实付金额、退款金额、净销售额和月度计划会检查指标、日期区间和分组粒度。命中内置模板可省去额外查库。其他可核验的写法通过同一授权、预算和缓存执行参考查询，额外访问计入 `sql_calls`，复用计入 `cache_hits`。发现冲突后在原有尝试预算内修订，重复错误触发熔断。
@@ -556,6 +588,8 @@ python -X utf8 scripts/day051.py --rl-python $rlPython --output reports/day05-1
 
 ### 2. 离线链路追踪与故障排查
 
+v3 的 `semantic.decision` 记录 `VERIFIED`、`MISMATCH`、`UNVERIFIED`、`NOT_APPLICABLE` 或 `VERIFICATION_ERROR`。只有已核验的业务结果可确认主题。汇总分别统计语义核验、冲突、修订、参考查库与探针调用。`semantic_elapsed_ms` 统计解析、分析、比对和决策阶段，探针单独计时。
+
 演示、命令行与网页入口分别将脱敏追踪写入 `reports/demo-trace.jsonl`、`reports/chat-trace.jsonl` 与 `reports/web-trace.jsonl`（并在同目录生成 `*-summary.jsonl`）。使用 [`scripts/trace.py`](scripts/trace.py) 可完全离线地排查任意请求（默认合并三个日志并输出 JSON，加 `--format text` 切换终端表格与调用树）：
 
 ```bash
@@ -598,6 +632,9 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 所有自动化回归测试均使用模拟模型与临时 SQLite 数据库，**无需 API 密钥、GPU 或外部模型服务**。请先安装测试依赖 `python -m pip install -e ".[test]"`，然后在仓库根目录运行：
 
 ```bash
+# 语义约束、反例、修订、记忆和评测隔离
+python -X utf8 -m unittest tests.test_semantic_spec tests.test_sql_analysis tests.test_semantic_probe tests.test_day052 tests.test_semantic_integration tests.test_semantic_validator tests.test_semantic_repair -v
+
 python -X utf8 -m unittest tests.test_sql_reliability tests.test_day05 tests.test_llm_clients tests.test_local -v
 
 # 跨组件最终验收，覆盖真实临时 SQLite 与模拟模型

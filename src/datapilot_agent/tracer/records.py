@@ -39,15 +39,22 @@ _ENUM = {
     "stop_reason": STOP_REASONS, "revision_reason": STOP_REASONS, "reason": _REASON,
     "dialect": {"sqlite"}, "strategy": {"F", "H", "I"}, "snapshot": {"A", "B"},
     "run_stage": set("RECEIVED RESOLVE GENERATE EXECUTE VERIFY RENDER WAIT_USER FAILED DONE DENIED".split()),
+    "semantic_status": {"VERIFIED", "UNVERIFIED", "NOT_APPLICABLE", "VERIFICATION_ERROR", "MISMATCH"},
+    "evidence": {"template", "probe", "reference", "counterexample", "none"},
     "validation_stage": {"precheck", "execute"},
     "sql_purpose": {"candidate", "reference"},
     "monthly_source": {"model", "fallback"}, "metric": {"net", "paid", "refunds", "orders"},
-    "rule": {"NET_SALES", "DUPLICATED_ORDER_AMOUNT", "NET_SALES_MISMATCH"},
+    "rule": {"NET_SALES", "DUPLICATED_ORDER_AMOUNT", "NET_SALES_MISMATCH", "GRAIN_MISMATCH",
+             "METRIC_MISMATCH", "COUNT_TARGET_MISMATCH", "DISTINCT_AMOUNT", "DATE_RANGE_MISMATCH",
+             "NULL_POLICY_MISMATCH", "GROUP_BY_MISMATCH", "ORDER_BY_MISMATCH", "INVALID_ROWS"},
     "replan_strategy": {"RANGE", "SPLIT"},
 }
 _MEMORY_FIELDS = frozenset("""metric target baseline comparison dimensions refund_basis unit display_unit
                               storage_unit year month baseline_month confirmed_topic""".split())
 _LIST = {**{key: _MEMORY_FIELDS for key in ("explicit_fields", "inherited_fields", "derived_fields", "missing_fields")},
+         "semantic_risks": {"JOIN_FANOUT", "GRAIN_MISMATCH", "COUNT_TARGET_MISMATCH", "LEFT_JOIN_FILTERED",
+                            "DISTINCT_AMOUNT", "DATE_RANGE_MISMATCH", "NULL_POLICY_MISMATCH",
+                            "GROUP_BY_MISMATCH", "ORDER_BY_MISMATCH", "METRIC_MISMATCH"},
          "tags": {"refund_fanout", "nullable_side_filtered", "distinct_amount", "inclusive_month_end"},
          "warning_codes": {"PROBE_ERROR", "REVISED_UNVERIFIED"}}
 _UTC = {"started_at", "ended_at"}

@@ -1,4 +1,4 @@
-"""单月净销售额的合成反例。只接受演示库已知口径。"""
+"""单月净销售额与语义核验的合成反例。只接受演示库已知口径。"""
 from datetime import date, timedelta
 import re
 from contextlib import nullcontext
@@ -32,19 +32,24 @@ def applicability(request, result):
     return None, "UNSUPPORTED_METRIC"
 
 
-def check(sql, start, state, *, span=None, context=None, clock=None, resource=None):
+def check(sql, start, state, *, span=None, context=None, clock=None, resource=None, spec=None, analysis=None):
     """执行两个快照，返回反例代码。合成金额均为分，不使用业务结果作答案。"""
     if resource is None:
         return "not_applicable"
     with span("probe.build", agent="VerifierAgent") if span else nullcontext():
-        end = (start + timedelta(days=32)).replace(day=1)
-        orders = [(1, start.isoformat(), 10000)]
-        # 拆分不改变退款总额，同额无退款订单增加整笔实付，下月首日不贡献净额。
-        # 无退款合计避开 10000，防止内连接丢单与重复累计相互抵消。
-        last = (end - timedelta(days=1)).isoformat()
-        extra = [(2, last, 6000), (3, last, 6000), (4, end.isoformat(), 7000)]
-        snapshots = (resource.snapshot(orders, [(1, 1500)]),
-                     resource.snapshot(orders + extra, [(1, 1000), (1, 500)]))
+        if spec:
+            from .semantic_probe import snapshots as make_snapshots, expected_rows
+            from .semantic_validator import mismatch_code
+            snapshots = [resource.snapshot(orders, refunds) for orders, refunds in make_snapshots(spec)]
+        else:
+            end = (start + timedelta(days=32)).replace(day=1)
+            orders = [(1, start.isoformat(), 10000)]
+            # 拆分不改变退款总额，同额无退款订单增加整笔实付，下月首日不贡献净额。
+            # 无退款合计避开 10000，防止内连接丢单与重复累计相互抵消。
+            last = (end - timedelta(days=1)).isoformat()
+            extra = [(2, last, 6000), (3, last, 6000), (4, end.isoformat(), 7000)]
+            snapshots = (resource.snapshot(orders, [(1, 1500)]),
+                         resource.snapshot(orders + extra, [(1, 1000), (1, 500)]))
     values = []
     for index, db in enumerate(snapshots, 1):
         if context is not None:
@@ -57,10 +62,16 @@ def check(sql, start, state, *, span=None, context=None, clock=None, resource=No
                          stage_timeout_ms=None if timeout is None else round(timeout * 1000, 3),
                          executed=True)
             state.probe_calls += 1
-            rows = (db.execute(sql) if timeout is None else db.execute(sql, timeout_seconds=timeout, max_rows=db.max_rows)).rows
+            result = (db.execute(sql) if timeout is None else db.execute(sql, timeout_seconds=timeout, max_rows=db.max_rows))
+            rows = result.rows
+        if spec:
+            values.append(mismatch_code(spec, analysis, result, expected_rows(spec, db.orders, db.refunds)))
+            continue
         if len(rows) != 1 or (rows[0][0] is not None and type(rows[0][0]) is not int):
             return "not_applicable"
         values.append(rows[0][0])
+    if spec:
+        return next((code for code in values if code), "pass")
     if values == [8500, 20500]:
         return "pass"
     if values == [8500, 30500]:

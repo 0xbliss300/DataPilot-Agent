@@ -8,6 +8,15 @@ from .status import TraceStage, TraceStatus
 
 
 class TraceSummary(TypedDict):
+    semantic_validation_count: int
+    semantic_mismatch_count: int
+    semantic_repair_attempts: int
+    semantic_repair_success: bool
+    semantic_verified: bool
+    semantic_unverified: bool
+    semantic_error_codes: list[str]
+    reference_sql_calls: int
+    semantic_elapsed_ms: float | None
     resources: dict[str, dict]
     schema_version: str
     trace_id: str | None
@@ -158,7 +167,27 @@ def build_summary(spans: list[dict]) -> TraceSummary:
     success = root.get("stop_reason") == "SUCCESS"
     accepted = [r for r in calls(TraceStage.ATTEMPT) if r.get("status") == "success"
                 and not r.get("error_code")]
+    semantic = calls(TraceStage.SEMANTIC_DECISION)
+    failures = [r for r in semantic if r.get("semantic_status") == "MISMATCH"]
+    # 一个请求可有多个 SQL 子任务，按请求和轮次关联，避免其他子任务的成功冒充修复。
+    corrected = {(r.get("request_id"), r.get("attempt", 0) + 1) for r in failures}
+    repaired = sum((r.get("request_id"), r.get("attempt")) in corrected for r in sql_model)
+    final = {}
+    for r in semantic:
+        key = r.get("request_id")
+        if key not in final or r.get("attempt", 0) >= final[key].get("attempt", 0):
+            final[key] = r
+    verified = success and bool(final) and all(r.get("semantic_status") == "VERIFIED" for r in final.values())
+    semantic_stages = {TraceStage.SEMANTIC_ANALYZE, TraceStage.SEMANTIC_RESOLVE,
+                       TraceStage.SEMANTIC_VALIDATE, TraceStage.SEMANTIC_DECISION}
     return TraceSummary(
+        semantic_validation_count=sum(r.get("semantic_status") != "NOT_APPLICABLE" for r in semantic),
+        semantic_mismatch_count=len(failures), semantic_repair_attempts=repaired,
+        semantic_repair_success=verified and repaired > 0, semantic_verified=verified,
+        semantic_unverified=bool(semantic) and not verified,
+        semantic_error_codes=sorted({r["error_code"] for r in semantic if r.get("error_code")}),
+        reference_sql_calls=sum(r.get("sql_purpose") == "reference" for r in sql),
+        semantic_elapsed_ms=_elapsed([r for r in spans if r.get("stage") in semantic_stages]),
         dialect_error_count=codes.count("DIALECT_MISMATCH"),
         schema_error_count=sum(c in {"UNKNOWN_COLUMN", "COLUMN_TABLE_MISMATCH",
                                      "UNKNOWN_ALIAS", "AMBIGUOUS_COLUMN"} for c in codes),

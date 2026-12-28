@@ -1,7 +1,20 @@
-"""适配单月合成探针的业务结论与追踪记录。"""
+"""汇总受控参考核对与合成探针的业务结论和追踪记录。"""
 
 
 class VerifierAgent:
+    @staticmethod
+    def validate(state, sql, result, reference, span, *, probed=False):
+        """围绕受控的参考查询记录本轮候选结论，不泄露 SQL 或实际结果。"""
+        from ..verification.semantic_validator import validate_semantics
+
+        def compare(statement):
+            with span("semantic.reference", agent="VerifierAgent"):
+                return reference(statement)
+
+        with span("semantic.validate", agent="VerifierAgent"):
+            return validate_semantics(state.semantic_spec, sql, result, state.analysis, compare,
+                                      business=state.business_state, probed=probed)
+
     @staticmethod
     def review(execute, action, payload, state, policy, span):
         """每题仅核查一个候选，修订后不追加复查预算。"""
