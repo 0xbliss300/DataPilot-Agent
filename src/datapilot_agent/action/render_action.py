@@ -4,8 +4,22 @@ from .base import ActionOutput
 from .payloads import RenderInput
 from .results import RenderResult
 from ..core.context import AgentContext
+from ..core.errors import ContractViolationError
 
 _WARNINGS = {"PROBE_ERROR": "探针运行失败，未完成复查。"}
+
+
+def metric_input(result, metric, dimensions, business):
+    """构造单指标展示输入。没有指定展示单位时，金额原值附上精确的元换算。"""
+    if len(result.columns) != len(dimensions) + 1 or (not dimensions and len(result.rows) > 1):
+        raise ContractViolationError("METRIC_MISMATCH", "查询结果与指标粒度不匹配。")
+    unit = business.display_unit if business else ("笔" if metric == "订单数" else "分")
+    summary = ""
+    if not business and unit == "分" and not dimensions and result.rows:
+        cents = result.rows[0][0]
+        if type(cents) is int:
+            summary = f"{metric}折合 {Decimal(cents) / 100:f} 元。"
+    return RenderInput(result, metric=metric, display_unit=unit, dimensions=dimensions, summary=summary)
 
 
 class RenderAction:

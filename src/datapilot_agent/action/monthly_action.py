@@ -47,6 +47,20 @@ def monthly_prompt(target: str, baseline: str, unit: str, metric: str = "净销�
             f"{join}依次输出 substr(o.day,1,7)、{expressions}，不计算变化率。")
 
 
+def period_sql(metric, start, end, dimensions=()):
+    """单月及分组参考查询，日期使用已解析的左闭右开区间，列来自固定白名单。"""
+    expression = _METRICS[metric][0]
+    cte = join = ""
+    if metric in ("净销售额", "退款金额"):
+        cte = "WITH r AS (SELECT order_id, SUM(cents) AS amount FROM refunds GROUP BY order_id)"
+        join = "LEFT JOIN r ON r.order_id=o.id"
+    group = {(): "", ("日期",): "o.day", ("月份",): "substr(o.day,1,7)"}[dimensions]
+    select = f"{group}, " if group else ""
+    suffix = " GROUP BY 1 ORDER BY 1" if group else ""
+    return (f"{cte} SELECT {select}{expression} FROM orders o {join} "
+            f"WHERE o.day >= '{start.isoformat()}' AND o.day < '{end.isoformat()}'{suffix}").strip()
+
+
 def reference_sql(target: str, baseline: str, unit: str, metric: str = "净销售额") -> str:
     """按下单月返回整数分或订单笔数，非法月份或口径抛 ValueError。"""
     columns = _columns(target, baseline, unit, metric)

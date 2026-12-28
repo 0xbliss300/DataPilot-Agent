@@ -42,7 +42,7 @@ class SessionTest(SessionCase):
         from tests.test_team import ScriptedClient
 
         scripts = Path(__file__).resolve().parents[1] / "scripts"
-        client = ScriptedClient("SELECT 13500", "SELECT 7000")
+        client = ScriptedClient(QUERY_B, QUERY_B.replace("04-01", "05-01").replace("03-01", "04-01"))
         output, settings = StringIO(), StringIO()
         db = self.path.parent / "data" / "demo.db"
         inputs = ["2025年3月净销售额", "那4月呢？", "/reset", "那4月呢？", "exit"]

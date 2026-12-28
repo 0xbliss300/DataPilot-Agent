@@ -5,7 +5,7 @@ from unittest.mock import patch
 from datapilot_agent.core.middleware import MiddlewarePipeline
 
 from tests import test_main_agent as fixture
-from tests.test_team import SessionCase
+from tests.test_team import FEB_COUNT, SessionCase
 
 
 class MemoryEvidenceTests(SessionCase):
@@ -15,7 +15,7 @@ class MemoryEvidenceTests(SessionCase):
         chats = self.build(
             [[fixture.call("2025年2月订单数")], "两单",
              [fixture.call("2025年4月退款金额")], "实测回复"],
-            "SELECT 2", "SELECT 0",
+            FEB_COUNT, "SELECT 0",
         )
         first = chats.ask("", "2025年2月订单数", True)
         session, agent = chats.sessions[first["session"]]

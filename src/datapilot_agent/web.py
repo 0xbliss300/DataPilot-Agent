@@ -23,6 +23,15 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
           "/app.js": ("app.js", "text/javascript")}
 
 
+def _web_query(result):
+    """在 HTTP 边界保留现有 JSON 表格、调用明细和统计字段。"""
+    table = None if result.table is None else dict(columns=result.table.columns, rows=result.text_rows())
+    return dict(question=result.question, reply=result.reply, reason=result.reason, table=table,
+                attempts=list(result.attempts), source=result.source, calls=result.calls,
+                executions=result.executions, probe_calls=result.probe_calls, cache_hits=result.cache_hits,
+                elapsed=result.elapsed)
+
+
 class Conversations:
     """单卡串行请求，最多保留 32 个会话的追问上下文。"""
 
@@ -112,8 +121,9 @@ class Conversations:
                 budget.check(self.clock())
                 if agent:
                     result = UserProxyAgent(agent).receive((question, emit, budget))
+                    result["tools"] = [_web_query(item) for item in result["tools"]]
                 else:
-                    result = SalesTool(session, emit, budget=budget).receive(question)
+                    result = _web_query(SalesTool(session, emit, budget=budget).receive(question))
                     result["main_calls"] = 0
                 return dict(result, session=sid, events=events, elapsed=round(perf_counter() - start, 2))
             finally:

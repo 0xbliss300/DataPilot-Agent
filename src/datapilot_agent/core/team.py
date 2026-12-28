@@ -8,7 +8,7 @@ from typing import Callable
 
 from .agent_runtime import AgentRuntime
 from .context import AgentContext
-from .errors import AgentConfigurationError, BudgetExhaustedError, ContractViolationError, LoopDetectedError
+from .errors import AgentConfigurationError, BudgetExhaustedError, ContractViolationError, LoopDetectedError, request_status
 from .message import AgentMessage, AgentReviewInfo
 from .middleware import (
     BudgetGuardMiddleware,
@@ -22,14 +22,15 @@ from ..action.base import ActionOutput, ActionStatus
 from ..action.monthly_action import monthly_prompt, reference_sql
 from ..action.payloads import MonthlyInput, RenderInput, SQLInput, VerifyInput
 from ..action.results import ClarifyResult, QueryResult, ReviewDecision
-from ..resource.schema import SchemaResource
 from ..resource.stats import BUSINESS_DB, ResourceStats
 from ..resource.probe import ProbeResource
 from ..agents.clarifier import ClarifierAgent
 from ..agents.verifier import VerifierAgent
 from ..memory.session_memory import AgentMemory
+from ..memory.types import BusinessState
 from ..resource.base import QueryDenied, validate_request_schema
 from ..verification.policy import Policy
+from ..verification.sales import UNVERIFIED, verify_period
 
 
 @dataclass
@@ -64,6 +65,7 @@ class SQLWorkflowConfig:
     probe_resource: ProbeResource | None = None
     item_id: str | int | None = None
     release_execution: bool = False
+    planned: BusinessState | None = None
 
     def __post_init__(self):
         if (not callable(self.clock) or (self.emit is not None and not callable(self.emit))
@@ -79,6 +81,10 @@ class AgentTeam:
         self.agent = analyst
         self.context = analyst.context
         self.emit = config.emit
+        self.planned = config.planned
+        if self.planned is not None and (type(self.planned) is not BusinessState or
+                                         not self.context.parent_request_id):
+            raise AgentConfigurationError("月度计划仅用于子查询核验")
         self.release_execution = config.release_execution
         self.policy = config.policy or Policy(config=self.context.verification)
         self.probe_resource = config.probe_resource
@@ -193,6 +199,7 @@ class AgentTeam:
             outcome = self._run_action(self.actions.monthly, payload)
             result = self._expect_action(outcome, ActionStatus.SUCCESS).data
             self.state.monthly_source = result.source
+            self.state.evidence_verified = True
             event.update(monthly_source=result.source, approved=result.source == "model",
                          reason="UNAVAILABLE" if candidate is None else
                          "MATCH" if result.source == "model" else "MISMATCH")
@@ -253,12 +260,14 @@ class AgentTeam:
                 self._check_budget()
                 memory.cancel_pending(ctx)
         elif self.state.stop_reason == "SUCCESS":
-            preserve_topic = plan.state is None and self.actions.schema.columns == SchemaResource.columns
-            with self.span("memory.commit", turn=turn):
-                # 结构化状态优先。旧单月模板仅在授权版本匹配且模板所需字段均可见时复用。
-                self._check_budget()
-                memory.commit_business(ctx, plan.state,
-                                       fallback_question=plan.resolved_question if preserve_topic else "")
+            preserve_topic = plan.state is None and self.actions.schema.supports_full_sales
+            # 旧主题只保存用户原文模板，不将未核验的数值当成结构化业务条件。
+            memory.confirm_result(
+                ctx, plan.state, status=self.state.stop_reason,
+                verified=self.state.evidence_verified or preserve_topic,
+                check_budget=self._check_budget, span=partial(self.span, "memory.commit", turn=turn),
+                fallback_question=plan.resolved_question if preserve_topic else "",
+            )
         memory.conversation.append(ctx.conv_id, request.question, reply.content,
                                    self.state.stop_reason, local=True, request_id=ctx.request_id)
         return reply
@@ -333,7 +342,7 @@ class AgentTeam:
                     code = self.state.stop_reason or code
                 self.state.stop_reason = code
                 self.state.stage = "DENIED" if code == "DENIED" else "FAILED"
-                root["status"] = "denied" if code == "DENIED" else "failed"
+                root["status"] = request_status(code)
                 root["error_code"] = code
                 if ctx.parent_request_id is None:
                     memory.conversation.append(ctx.conv_id, request.question, "", code,
@@ -393,19 +402,14 @@ class AgentTeam:
         with self.span("llm.generate", agent="SQLAnalystAgent", input_tokens=None,
                        executed=False, output_tokens=None) as event:
             def on_start(timeout):
-                event["stage_timeout_ms"] = round(timeout * 1000, 3)
                 self.state.llm_calls += 1
 
             if self.emit:
                 self.emit("SQLAnalystAgent", f"{self.context.model_version} · 第 {request.attempt} 次生成 SQL")
             self._check_bindings()
-            try:
-                response = AgentRuntime.run_thinking(
-                    self.agent, request, clock=self.clock, event=event, on_start=on_start,
-                )
-            finally:
-                if event.get("executed"):
-                    event["model_verified"] = getattr(self.agent.client, "model_verified", False) is True
+            response = AgentRuntime.run_thinking(
+                self.agent, request, clock=self.clock, event=event, on_start=on_start,
+            )
             self._check_bindings()
             self.pipeline.after(self.context, response)
             return response
@@ -441,6 +445,15 @@ class AgentTeam:
             return AgentReviewInfo(False, decision.code), warnings, decision.hint
         return review, warnings, hint
 
+    def _period_reference(self, sql):
+        # 参考查询复用候选的动作守卫、授权、时限、缓存和执行统计。
+        self._check_budget()
+        self._check_bindings()
+        if self.emit:
+            self.emit("VerifierAgent", "核对业务范围及实际结果")
+        output = self.execute_sql(SQLInput(sql, self.state.candidate_id, "reference"))
+        return self._expect_action(output, ActionStatus.SUCCESS).data
+
     def _generate(self, request, *, raw=False):
         """每轮复核候选结果；月度核对可单独取得原始 QueryResult。"""
         agent, state = self.agent, self.state
@@ -473,8 +486,21 @@ class AgentTeam:
                     if review.approved and raw:
                         return output.data
                     review, warnings, hint = self._verify_candidate(request, candidate_sql, output.data, review)
+                    business = state.business_state
+                    target = business or self.planned
+                    if review.approved and target and target.target:
+                        state.stage = "VERIFY"
+                        with self.span("review", agent="VerifierAgent") as event:
+                            verified = verify_period(target, candidate_sql, output.data, self._period_reference)
+                            state.evidence_verified = verified is True
+                            event["approved"] = state.evidence_verified
+                            if verified is False:
+                                event.update(status="failed", error_code="METRIC_MISMATCH")
+                                review = AgentReviewInfo(False, "METRIC_MISMATCH")
+                                hint = "请核对指标、下单日期范围、退款汇总粒度与分组维度"
+                            elif verified is None:
+                                warnings = (UNVERIFIED, *warnings)
                     if review.approved:
-                        business = state.business_state
                         content = self._render(RenderInput(
                             output.data, warnings=warnings,
                             metric=business.metric if business and business.target else "",

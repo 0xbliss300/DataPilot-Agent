@@ -5,7 +5,7 @@ from unittest.mock import patch
 from datapilot_agent.qa import ChatSession
 
 from tests import test_main_agent as fixture
-from tests.test_team import SessionCase
+from tests.test_team import MAR_COUNT, APR_COUNT, SessionCase
 
 
 class IsolationTests(SessionCase):
@@ -52,7 +52,7 @@ class IsolationTests(SessionCase):
                 self.assertIsNone(session.memory.business.get_confirmed(session.conv_id))
 
     def test_main_to_structured_followup(self):
-        chats = self.build([[fixture.call("2025年3月订单数")], "两单"], "SELECT 2", "SELECT 1")
+        chats = self.build([[fixture.call("2025年3月订单数")], "两单"], MAR_COUNT, APR_COUNT)
         result = chats.ask("", "查2025年3月订单数", True)
         session, _ = chats.sessions[result["session"]]
         followup = chats.ask(result["session"], "那4月呢？", True)
@@ -63,7 +63,7 @@ class IsolationTests(SessionCase):
 
     def test_explicit_parent_scope_overrides_last_tool(self):
         chats = self.build([[fixture.call("2025年3月订单数"), fixture.call("2025年4月退款金额", "b")],
-                            "两单"], "SELECT 2", "SELECT 0")
+                            "两单"], MAR_COUNT, "SELECT 0")
         result = chats.ask("", "2025年3月订单数", True)
         session, _ = chats.sessions[result["session"]]
         state = session.memory.business.get_confirmed(session.conv_id)

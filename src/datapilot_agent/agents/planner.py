@@ -2,17 +2,20 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
-import inspect
 import re
 from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
 from ..action.executor import ActionExecutor
+from ..action.results import QueryResult, SalesQueryResult
 from ..action.sales_actions import SalesQueryAction, execute_sales_tool
+from ..core.agent_runtime import AgentRuntime
 from ..core.agent import Agent, exclusive_run
 from ..core.errors import ContractViolationError
 from ..llm.errors import ModelServiceError
+from ..memory.temporal import month_range
+from ..memory.types import BusinessState, DateRange
 from ..core.budget import TimeBudget
 from ..core.config import ModelConfig
 from ..core.context import AgentContext
@@ -20,8 +23,6 @@ from ..core.middleware import (
     BudgetGuardMiddleware,
     MiddlewarePipeline,
     ModelContractGuard,
-    extract_usage,
-    stage_budget,
 )
 
 FIELDS = {
@@ -54,26 +55,21 @@ def complete(client, messages, context, clock, event, *, tools, client_prompt):
 
     event.update(executed=False, input_tokens=None, output_tokens=None, model_verified=False)
     validate()
-    try:
-        params = inspect.signature(client.complete).parameters.values()
-    except (TypeError, ValueError):
-        params = ()
-    kwargs = {"tools": tools}
-    with stage_budget(context, context.llm_timeout, clock) as timeout:
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD or
-               (p.name == "timeout" and p.kind != inspect.Parameter.POSITIONAL_ONLY) for p in params):
+    timed = AgentRuntime.validate_generate(client.complete, allow_untimed=True, tools=tools)
+
+    def invoke(timeout):
+        kwargs = {"tools": tools}
+        if timed:
             kwargs["timeout"] = timeout
-        event.update(stage_timeout=timeout, stage_timeout_ms=round(timeout * 1000, 3), executed=True)
         try:
             reply = client.complete(messages, **kwargs)
         except ModelServiceError as exc:
             event["error_code"] = exc.code
             raise
-        # 客户端异常退出时可能仍持有上次调用的用量。
-        event["input_tokens"], event["output_tokens"] = extract_usage(client)
-        event["model_verified"] = getattr(client, "model_verified", False)
         validate()
         return reply
+
+    return AgentRuntime.call_model(context, client, invoke, clock=clock, event=event)
 
 
 class PlannerAgent(Agent):
@@ -139,15 +135,31 @@ class PlannerAgent(Agent):
             clock=self.clock, contract_guard=None, max_tool_calls=MAX_PLAN_QUERIES - prior_main_queries,
         )
         self._budget_guard = self.pipeline.get(BudgetGuardMiddleware)
+        self._planned = None
+        self.verified = True
         self._executor = ActionExecutor(self.pipeline)
-        self._query_action = SalesQueryAction(self._receive_query, self.results, self._budget_guard.check_budget)
-        self._executor.register(self._query_action, str, dict)
+        self._query_action = SalesQueryAction(self._receive_query)
+        self._executor.register(self._query_action, str, SalesQueryResult)
 
     def _receive_query(self, context, question):
         receive_planned = getattr(self.tool, "receive_planned", None)
         if callable(receive_planned):
-            return receive_planned(question, context, self.clock)
-        return self.send(self.tool, question)
+            result = receive_planned(question, context, self.clock, planned=self._planned)
+        else:
+            result = self.send(self.tool, question)
+        # 独立规划器兼容旧工具，字典只在此入口转换。
+        typed = result
+        if type(result) is dict:
+            table = result.get("table")
+            if table:
+                table = QueryResult(tuple(table.get("columns", ())), tuple(map(tuple, table["rows"])), 0)
+            typed = SalesQueryResult(question, result.get("reply", ""), result["reason"], table)
+        if type(typed) is not SalesQueryResult:
+            raise TypeError("无效的规划查询结果")
+        if typed.reason == "SUCCESS":
+            self._budget_guard.check_budget(context)
+        self.results.append(result)
+        return typed
 
     def _span(self, stage, **extra):
         if not self.tracer:
@@ -163,6 +175,7 @@ class PlannerAgent(Agent):
     def _run_plan(self, plan):
         self.pipeline.reset()
         self.replans = 0
+        self.verified = True
         memory = getattr(getattr(self.tool, "session", None), "memory", None)
         execution_scope = (
             memory.execution_scope(self.context, release_span=partial(self._span, "memory.release"))
@@ -222,9 +235,16 @@ class PlannerAgent(Agent):
         join = "退款先按订单汇总为 r 再左连接为 t，无退款按零。" if key in ("net", "refunds") else "只查 orders o。"
         q = (f"按月统计{label}，使用 {condition} 筛选并按月份分组。{join}"
              f"依次输出 {group}、{expr}，每月一行。")
-        output = execute_sales_tool(
-            self._executor, self.context, self._query_action, q, stage="planner.query",
-        )
+        # 计划范围来自通过校验的参数，避免从生成的提示词倒推月份和指标。
+        start = month_range(*map(int, months[0].split("-"))).start
+        end = month_range(*map(int, months[-1].split("-"))).end
+        self._planned = BusinessState(metric=label, target=DateRange(start, end), dimensions=("月份",))
+        try:
+            output = execute_sales_tool(
+                self._executor, self.context, self._query_action, q, stage="planner.query",
+            )
+        finally:
+            self._planned = None
         if output.error_code == "TIMEOUT":
             raise TimeoutError(output.message or "请求总时间预算已耗尽")
         if output.status != "success":
@@ -234,13 +254,14 @@ class PlannerAgent(Agent):
                 check.update(status="failed", approved=False, error_code=output.error_code)
             return None
         with self._span("planner.check", metric=key) as check:
-            rows = (output.data["table"] or {}).get("rows", [])
+            rows = output.data.text_rows()
             valid = (len(rows) == len(months) and all(len(r) == 2 and r[0] in months and
                      re.fullmatch(r"-?[0-9]+", r[1] or "") for r in rows))
             values = {m: int(v) for m, v in rows} if valid else {}
             if len(values) != len(months):
                 check.update(status="failed", approved=False, error_code="INVALID_ROWS")
                 return None
+            self.verified &= output.data.verified
             check["approved"] = True
             return values
 

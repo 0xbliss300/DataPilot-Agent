@@ -58,6 +58,15 @@ class AgentMemory:
         """仅处理单月简短追问。缺少前文时返回 None，避免跨会话猜测。"""
         return resolve_question(self.business.snapshot(conv_id).topic, question)
 
+    def confirm_result(self, context, state, *, status, verified, check_budget, span, fallback_question=""):
+        """两个编排入口共用确认条件。未验证、失败或子请求保留原快照和待补字段。"""
+        if context.parent_request_id is not None or status != "SUCCESS" or not verified:
+            return False
+        with span():
+            check_budget()
+            self.commit_business(context, state, fallback_question=fallback_question)
+        return True
+
     def commit_business(self, context: AgentContext, state: BusinessState | None, *,
                         fallback_question: str = "") -> None:
         """根请求成功后替换快照，单月原文可保留复杂条件。权限版本不匹配时抛 ValueError。"""

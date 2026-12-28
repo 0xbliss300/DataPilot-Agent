@@ -45,7 +45,7 @@ from datapilot_agent.tracer.tracer import Tracer
 from datapilot_agent.verification.policy import Policy
 from datapilot_agent.web import Conversations
 from tests.test_core_framework import FakeClock, SpyResource
-from tests.test_team import ScriptedClient, SessionCase
+from tests.test_team import MAR_COUNT, ScriptedClient, SessionCase
 from tests.test_verification import BAD, GOOD, QUESTION
 
 
@@ -687,7 +687,7 @@ class TestLoopCircuitBreakerAndBudgetConsistency(SessionCase):
             },
         ]
         local_responses = [
-            {"choices": [{"finish_reason": "stop", "message": {"content": "SELECT COUNT(*) FROM orders"}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"content": MAR_COUNT}}]},
         ]
         chats = _dual_conversations(self, main_responses, local_responses)
         res = chats.ask("", "重复查询测试", True)

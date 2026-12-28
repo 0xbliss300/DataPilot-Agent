@@ -6,7 +6,15 @@ from .temporal import month_range, offset_month, relative_month
 from .types import BusinessState, FieldSource, PendingClarification
 
 
-METRIC = re.compile(r"净销售额|退款金额|订单数量|订单数|实付金额")
+ALIASES = {
+    "净销售额": r"净销售额|净销售金额|净额",
+    "订单数": r"订单(?:总?数(?:量)?|量)|总?单量",
+    "退款金额": r"退款金额|退款总额|退款额",
+    "实付金额": r"实付(?:金额|总额)?",
+}
+ISO_MONTH = re.compile(r"(\d{4})-(0[1-9]|1[0-2])(?![\d-])")
+ISO_DAY = re.compile(r"(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)")
+METRIC = re.compile("|".join(f"(?P<{name}>{pattern})" for name, pattern in ALIASES.items()))
 DATE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月")
 PAIR = re.compile(r"(\d{4}年)?\d{1,2}月(?:相比|比|和|与)(\d{4}年)?\d{1,2}月")
 REMOVE = re.compile(r"(?:不再|取消|不|别|去掉)(?:比较|对比|同比|环比)了?|只看本月|只看当月")
@@ -14,11 +22,21 @@ SWITCH = re.compile(r"^(?:改为|改成|换为|换成|换到|改看|换看)")
 DIMENSION = re.compile(r"按日|按天|按月")
 # 只接收完整命中的词组。残留地域、产品、排名、原因等限定词时禁止降级成两月模板。
 WORDS = re.compile(
-    r"请问|查询|统计|按日|按天|按月|那(?:么)?|只看|看看|的|呢|怎么样|如何|是多少|多少|了|展示|显示|"
+    r"请问|查询|查一下|查|统计|按日|按天|按月|那(?:么)?|只看|看看|的|呢|怎么样|如何|是多少|多少|了|展示|显示|"
     r"下降|增长|变化|减少|增加|涨幅|降幅|变化率|和|与|相比|比较|对比|环比|同比|"
     r"去年同期|去年|同期|本月|这个月|上个月|上月|上一个月|百分比|金额|数量|单位[为：:]?|"
     r"按|分|元|笔|比|[，, ]"
 )
+
+
+def normalize_dates(text):
+    """日期先于月份转换，避免将具体日误读为全月。"""
+    return ISO_MONTH.sub(r"\1年\2月", ISO_DAY.sub(r"\1年\2月\3日", text))
+
+
+def metric_names(text):
+    """保留用户提及指标的顺序，解析与证据检查共用标准名称。"""
+    return [match.lastgroup for match in METRIC.finditer(text)]
 
 
 class Draft:
@@ -161,6 +179,7 @@ def _presentation(draft, text, report, monthly, require_unit):
 
 def resolve_business(text, payload, permission_version):
     """合并单月或两月问题，返回状态及缺项。无法完整识别返回 None，非法日期抛 ValueError。"""
+    text = normalize_dates(text)
     pending = payload.pending
     prior = pending.state if pending else payload.confirmed
     if text == "数量" and not prior and not payload.pending_comparison:
@@ -185,8 +204,8 @@ def resolve_business(text, payload, permission_version):
         text = text.replace("订单退款净销售额汇总", "净销售额")
     if monthly:
         text = text.split("，")[0]
-    metrics = METRIC.findall(text)
-    metric = metrics[0].replace("订单数量", "订单数") if metrics else ""
+    metrics = metric_names(text)
+    metric = metrics[0] if metrics else ""
     dates = DATE.findall(text)
     year = re.search(r"\d{4}年", text)
     remove = bool(REMOVE.search(text))

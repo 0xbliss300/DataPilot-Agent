@@ -1,40 +1,25 @@
 """主模型与规划器委派已注册的销售业务动作。"""
 from .base import ActionOutput, ActionStatus
-from ..core.errors import STOP_REASONS
+from .results import SalesQueryResult
+from ..core.errors import request_status
 
 
 class SalesQueryAction:
-    def __init__(self, query, results, check_budget, *, compare_months=False):
+    def __init__(self, query, *, compare_months=False):
         self.name = "tool.compare_months" if compare_months else "tool.query_sales"
         self._query = query
-        self._results = results
-        self._check_budget = check_budget
 
-    def run(self, context, payload: str) -> ActionOutput[dict]:
-        """查询或比较一次，保留网页明细并向中间件返回结构化终态。"""
+    def run(self, context, payload: str) -> ActionOutput[SalesQueryResult]:
+        """只映射查询终态，委派记录由调用方持有。"""
         result = self._query(context, payload)
-        if type(result) is not dict:
-            raise TypeError("销售查询必须返回字典")
-        reason = result.get("reason")
-        if type(reason) is not str or (reason not in STOP_REASONS and reason != "FAILED"):
-            raise ValueError("销售查询返回了无效的结束原因")
-        if reason == "SUCCESS":
-            self._check_budget(context)
-        else:
-            message = result["reply"]
-            if not isinstance(message, str):
-                raise TypeError("销售查询必须返回文本说明")
-        # 网页展示所有已完成的委派，包含拒绝和失败的查询明细。
-        self._results.append(result)
-        if reason == "SUCCESS":
+        if type(result) is not SalesQueryResult:
+            raise TypeError("销售查询必须返回 SalesQueryResult")
+        reason, message = result.reason, result.reply
+        status = ActionStatus(request_status(reason))
+        if status == ActionStatus.SUCCESS:
             return ActionOutput.success(result)
-        if reason == "DENIED":
-            return ActionOutput.denied(message)
-        if reason in ("CLARIFY", "MISSING_TOPIC"):
-            return ActionOutput(ActionStatus.NEED_CLARIFICATION, result, reason, message)
-        if reason == "UNSUPPORTED":
-            return ActionOutput.unsupported(message)
-        return ActionOutput.failure(reason, message, data=result)
+        data = None if status in (ActionStatus.DENIED, ActionStatus.UNSUPPORTED) else result
+        return ActionOutput(status, data, reason, message)
 
 
 class MonthlyPlanAction:

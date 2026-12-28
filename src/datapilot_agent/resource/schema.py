@@ -60,6 +60,11 @@ class SchemaResource:
     columns = _columns(SALES.tables)
     rules = SALES.rules
 
+    @property
+    def supports_full_sales(self):
+        """内置汇总提示与完整销售模板均要求所有业务字段可见。"""
+        return self.columns == _columns(SALES.tables)
+
     def __init__(self, allowed=None):
         """按列裁剪。任一端不可见时丢弃关系，不向受限角色发送全库业务规则。"""
         allowed = self.columns if allowed is None else allowed

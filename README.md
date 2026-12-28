@@ -56,6 +56,8 @@
 
 ## 系统架构
 
+销售查询动作返回 `SalesQueryResult`，主模型和规划器收集执行记录。Web 在 HTTP 输出时把结果转换成原有的 JSON 表格。拒绝和超时仍保留执行明细。
+
 ### 1. 整体架构与调用流程
 
 ![DataPilot-Agent 整体架构。主模型可直接委派查询或由 PlannerAgent 拆分任务，命令行直接进入 ChatSession。两条路径共用澄清、SQL 生成、只读执行和结果核对流程。](docs/agent-architecture.svg)
@@ -210,6 +212,7 @@ DataPilot-Agent/
 │   │   ├── execution_memory.py    # 根请求 SQL 结果、候选状态与失败集
 │   │   └── session_memory.py      # 三层记忆聚合与根请求释放
 │   ├── verification/               # 单月净销售额风险打分（risk）、策略筛选（policy）与内存探针（probe）
+│   │   └── sales.py               # 销售指标、日期边界及参考结果核验
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
 │   ├── web.py                      # 本机 HTTP 对话服务与内存会话管理
@@ -423,6 +426,10 @@ print(session.ask("那 4 月呢？"))
 
 ## 业务核对与验证体系
 
+单月订单数、实付金额、退款金额、净销售额和月度计划会检查指标、日期区间和分组粒度。命中内置模板可省去额外查库。其他可核验的写法通过同一授权、预算和缓存执行参考查询，额外访问计入 `sql_calls`，复用计入 `cache_hits`。发现冲突后在原有尝试预算内修订，重复错误触发熔断。
+
+这套核验只覆盖受支持的销售口径。无法确认的结构化查询会提示“查询口径尚未充分核验”，保留之前确认的业务条件。即使参考值相同，也不能证明任意复杂 SQL 语义等价。
+
 ### 1. 单月净销售额风险复查与九组对照设计
 
 为避免“SQL 语法正确但业务口径算错”，框架内置基于规则风险打分与隔离内存探针的复查机制（支持通过 `python -X utf8 -m unittest tests.test_verification -v` 离线回归）：
@@ -462,7 +469,9 @@ print(session.ask("那 4 月呢？"))
 | [`BusinessMemory`](src/datapilot_agent/memory/business_memory.py) | 每会话最多 1 份已确认条件与 1 份待补充条件 | 已确认条件为结构化业务状态或受权限约束的复杂单月模板。澄清仅通过 `BusinessReader` 读取，根请求通过 `BusinessStore` 提交。显式输入优先于继承及默认值，每轮复核权限 |
 | [`ExecutionMemory`](src/datapilot_agent/memory/execution_memory.py) | 单次根请求及其子任务 | 同会话、根请求、快照、权限版本、资源身份和行数上限下，去首尾空白后的相同 SQL 可复用执行结果。失败集按子任务隔离，根请求退出时统一清理 |
 
-主模型将本轮成功查询和规划结果的业务范围与根问题核对，检查能识别的指标、月份、比较条件与分组粒度。可识别的查数请求需要本轮查询结果支持。委派结果与根问题不匹配时，保留先前确认的业务条件。概念解释可直接回答。范围核对以澄清状态、词表和规划参数为依据，SQL 语义仍由执行和业务核对流程检查，复杂自然语言可能超出规则覆盖范围。
+纯概念问题可直接解释，同时要求实际数字的问题必须取得查询证据。主模型按月份、比较关系和分组粒度核对工具结果。对可识别的单指标结果按指标归并，同口径冲突时停止确认，一致时由程序渲染，保留空表、NULL 和零的区别。只有根请求可以确认业务条件，提交前再次检查预算和授权。复杂单月追问仍兼容受权限限制的原问题模板。
+
+主模型、重规划和 SQL 生成共享模型阶段计时。调用前预算耗尽不计次，调用后超时计一次且 Token 留空。同步客户端可能在截止时间之后才返回，迟到结果会被丢弃。
 
 结构化单月单指标查询有唯一匹配的单列标量结果时，程序按实际返回值和根请求单位渲染答复，并将该答复记入主模型历史。比如 3 月订单数查得 2 单，主模型摘要写成 999 单时，用户和后续对话仍只接收实际的 2 单。多项匹配和复杂分析仍依赖各自的业务核对，主模型摘要暂无逐数核验。
 
@@ -529,6 +538,9 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 所有自动化回归测试均使用模拟模型与临时 SQLite 数据库，**无需 API 密钥、GPU 或外部模型服务**。请先安装测试依赖 `python -m pip install -e ".[test]"`，然后在仓库根目录运行：
 
 ```bash
+# 跨组件最终验收，覆盖真实临时 SQLite 与模拟模型
+python -X utf8 -m unittest tests.test_final_acceptance -v
+
 # 1. 核心框架、生命周期、中间件、资源统计与固定回放专项测试
 python -X utf8 -m unittest tests.test_agent_lifecycle tests.test_agent_request_scope tests.test_agent_workflow_boundary tests.test_non_sql_agent tests.test_core_framework tests.test_middleware tests.test_resource_stats tests.test_demo -v
 

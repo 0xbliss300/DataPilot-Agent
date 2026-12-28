@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal, get_args
 
+from ..core.errors import STOP_REASONS
 from ..memory.types import BusinessState, PendingClarification
 from ..verification.risk import Risk
 from ..resource.types import QueryResult
@@ -56,3 +57,40 @@ class MonthlyResult:
     delta_cents: int | None = None
     change_rate: Decimal | None = None
     delta_count: int | None = None
+
+
+@dataclass(frozen=True)
+class SalesQueryResult:
+    """单次销售查询结果。保留原始值，只有展示和模型观察时才转换为文本。"""
+    question: str
+    reply: str
+    reason: str
+    table: QueryResult | None = None
+    attempts: tuple[dict, ...] = ()
+    source: str = ""
+    calls: int = 0
+    executions: int = 0
+    probe_calls: int = 0
+    cache_hits: int = 0
+    elapsed: float = 0
+    verified: bool = False
+
+    def __post_init__(self):
+        if type(self.reason) is not str or self.reason not in STOP_REASONS | {"FAILED"}:
+            raise ValueError("销售查询返回了无效的结束原因")
+        if type(self.reply) is not str or type(self.question) is not str:
+            raise TypeError("销售查询需要文本问题和回复")
+        if self.table is not None and type(self.table) is not QueryResult:
+            raise TypeError("销售查询表格类型错误")
+        if any(type(n) is not int or n < 0 for n in
+               (self.calls, self.executions, self.probe_calls, self.cache_hits)):
+            raise ValueError("调用次数必须为非负整数")
+
+    def text_rows(self):
+        return [[None if v is None else str(v) for v in row] for row in self.table.rows] if self.table else []
+
+    def __getitem__(self, key):
+        # 兼容直接读取工具执行明细和计数的旧调用方。
+        if key not in self.__dataclass_fields__:
+            raise KeyError(key)
+        return getattr(self, key)

@@ -101,7 +101,8 @@ class MemoryIntegrationTests(SessionCase):
             memory.release(root)
 
     def test_default_and_explicit_units(self):
-        session = self.session("SELECT 7000", "SELECT 0", "SELECT 0")
+        april = QUERY_B.replace("04-01", "05-01").replace("03-01", "04-01")
+        session = self.session(april, "SELECT 0", "SELECT 0")
         answer = session.ask("2025年4月净销售额，按元展示")
         self.assertIn("70.00", answer)
         self.assertIn("整数分", session.client.requests[-1].question)

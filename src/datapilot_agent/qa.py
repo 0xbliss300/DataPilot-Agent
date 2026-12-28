@@ -200,7 +200,7 @@ class ChatSession:
         return _reuse_clarification(self.memory, context, question, output)
 
     def ask(self, question, *, observer=None, turn_cache=None, emit=None, item_id=None,
-            deadline=None, context=None, clock=None):
+            deadline=None, context=None, clock=None, _planned=None):
         """每题分配新的请求编号。失败抛出 ValueError、RuntimeError 或 TimeoutError。"""
         self.last_state = None
         implicit_context = context is None
@@ -224,12 +224,12 @@ class ChatSession:
             observer=observer,
             turn_cache=turn_cache,
             emit=emit,
-            item_id=item_id,
+            item_id=item_id, _planned=_planned,
             context=context, deadline=deadline, clock=clock,
         )
 
     def submit(self, request, labels=None, *, observer=None, turn_cache=None, emit=None, item_id=None,
-               deadline=None, context=None, clock=None):
+               deadline=None, context=None, clock=None, _planned=None):
         """执行已装配请求。固定演示沿用契约样例中的 request_id。"""
         self.last_state = None
         # 进入流程前还没有运行状态，先拒绝错误类型，避免清理阶段掩盖异常。
@@ -271,7 +271,7 @@ class ChatSession:
             workflow_config=SQLWorkflowConfig(
                 clock=clock, emit=emit, policy=self.policy, probe_resource=resources.probe,
                 item_id=request.request_id if item_id is None else item_id,
-                release_execution=scoped_execution is None,
+                release_execution=scoped_execution is None, planned=_planned,
             ),
         ).build()
         try:

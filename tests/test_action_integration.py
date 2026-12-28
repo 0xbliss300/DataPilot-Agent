@@ -5,7 +5,7 @@ from datapilot_agent.action.executor import ActionExecutor
 from datapilot_agent.action.monthly_action import reference_sql
 from datapilot_agent.qa import ChatSession
 from datapilot_agent.verification.policy import Policy
-from tests.test_team import ScriptedClient, SessionCase
+from tests.test_team import MAR_COUNT, APR_COUNT, ScriptedClient, SessionCase
 from tests.test_verification import BAD, GOOD, QUESTION
 
 
@@ -27,7 +27,7 @@ class ActionIntegrationTest(SessionCase):
         self.addCleanup(spy.stop)
 
     def test_followup_needs_this_sessions_confirmed_topic(self):
-        session = self.session("SELECT 1", "SELECT 2")
+        session = self.session(MAR_COUNT, APR_COUNT)
         self.assertIn("补充年份", session.ask("那4月呢"))
         self.assertEqual(self.calls, [("clarify", None)])
         self.assertEqual(session.last_state.stop_reason, "MISSING_TOPIC")

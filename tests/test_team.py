@@ -7,6 +7,12 @@ from datapilot_agent.qa import ChatSession
 from datapilot_agent.resource.sqlite_db import SQLiteResource, initialize
 
 
+# 需要继承业务条件的回放必须真正查询对应月份，常量无法证明查询范围。
+FEB_COUNT = "SELECT COUNT(*) FROM orders WHERE day >= '2025-02-01' AND day < '2025-03-01'"
+MAR_COUNT = "SELECT COUNT(*) FROM orders WHERE day >= '2025-03-01' AND day < '2025-04-01'"
+APR_COUNT = "SELECT COUNT(*) FROM orders WHERE day >= '2025-04-01' AND day < '2025-05-01'"
+
+
 class ScriptedClient:
     provider, model = "openai", "test"
 

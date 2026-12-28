@@ -20,6 +20,7 @@ class RunState:
     cache_hits: int = 0
     stop_reason: str = ""
     monthly_source: str = ""
+    evidence_verified: bool = False
     business_state: BusinessState | None = None
     # 团队运行期间引用执行记忆中的本请求集合，由循环熔断中间件写入。
     seen_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)

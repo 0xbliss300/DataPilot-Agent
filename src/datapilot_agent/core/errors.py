@@ -42,6 +42,12 @@ ERROR_CODES = frozenset(CATEGORIES)
 STOP_REASONS = ERROR_CODES | {"SUCCESS", "CLARIFY", "MISSING_TOPIC", "UNSUPPORTED", "CANCELLED"}
 
 
+def request_status(reason):
+    """编排、工具和动作共用的请求终态，未知原因按失败处理。"""
+    return {"SUCCESS": "success", "DENIED": "denied", "UNSUPPORTED": "unsupported",
+            "CLARIFY": "need_clarification", "MISSING_TOPIC": "need_clarification"}.get(reason, "failed")
+
+
 def _as_str(value):
     return value.value if isinstance(value, StrEnum) else value
 
