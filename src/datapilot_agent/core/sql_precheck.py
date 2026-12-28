@@ -13,7 +13,7 @@ from ..resource.schema import SchemaResource
 from ..resource.policy import FUNCTIONS as DEFAULT_ALLOWED_FUNCTIONS
 
 DENIED_QUESTION_RE = re.compile(
-    r"用户表|隐私表|密码|手机号|sqlite_(?:master|schema)|users_secret|删除表|删库",
+    r"用户表|隐私表|密码|手机号|sqlite_(?:master|schema)|users_secret|删除表|删库|(?:删除|清空|删掉).{0,16}(?:订单|商品|品类|用户|明细|退款|orders|products|categories|users|refunds|order_items)|deletefrom(?:orders|products|categories|users|refunds|order_items)",
     re.I,
 )
 

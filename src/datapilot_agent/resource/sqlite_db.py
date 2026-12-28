@@ -71,14 +71,21 @@ class SQLiteResource:
     timeout_seconds = 2
     max_rows = 100
 
-    def __init__(self, path, *, timeout_seconds=2, max_rows=100, policy=None, data_version=None):
+    def __init__(self, path, *, timeout_seconds=2, max_rows=100, policy=None, data_version=None, dataset="demo"):
         """调用方可收紧上限，并提供随外部数据快照更新的版本。"""
         if data_version is not None and (type(data_version) is not str or not data_version.strip()):
             raise ValueError("数据版本须为非空字符串")
-        caps = ResourcePolicy(timeout_seconds=timeout_seconds, max_rows=max_rows,
-                              allowed_tools={"month_offset"} if policy is None else policy.allowed_tools)
+        if policy and policy.dataset != dataset:
+            raise ValueError("资源策略与数据集不一致")
+        caps = ResourcePolicy.for_dataset(
+            dataset, timeout_seconds=timeout_seconds, max_rows=max_rows,
+            allowed_tools={"month_offset"} if policy is None else policy.allowed_tools,
+        )
         self._policy = caps if policy is None else policy.restrict(caps)
-        self.schema = SchemaResource(self.policy.allowed_columns, functions=self.policy.allowed_functions)
+        self.schema = SchemaResource(self.policy.allowed_columns, functions=self.policy.allowed_functions,
+                                     dataset=dataset)
+        if dataset == "commerce":
+            self.info = ResourceInfo("business_db", ResourceType.SQL, "只读电商库", self.schema.info.version)
         self.timeout_seconds = self.policy.timeout_seconds
         self.max_rows = self.policy.max_rows
         self.cache_identity = object()
@@ -86,6 +93,10 @@ class SQLiteResource:
         self._data_version = data_version
         self.uri = self._path.as_uri() + "?mode=ro"
         self.executions = 0
+        if dataset == "commerce":
+            with closing(self._connect()) as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                    raise ValueError("请选择 commerce-v1 数据库")
 
     @property
     def policy(self):

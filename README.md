@@ -45,6 +45,8 @@
 
 ## 核心功能
 
+- **经营分析与评测**　支持商品排行、品类净额与退款率、购买人数与复购、月度趋势与环比。可选择内置查询或模型生成，独立评测分别报告每条路径的实际结果。
+- **数据集切换与单品核对**　默认使用两表库 `demo`。启动时选择 `commerce` 可查询六表合成数据，按商品明细扣除分次退款。全期单品净销售额使用独立参考查询核对。
 - **SQL 方言与字段诊断**　本机 SQL 模型生成的候选先在无业务数据的 SQLite 内存库中编译。遇到不兼容函数、字段归属错误或别名歧义时，Agent 在当前预算内请求模型修订。权限拒绝立即停止。
 - **受限只读执行与细粒度授权**：会话从 SQL 资源的 `ResourcePolicy` 派生模型可见字段、合成探针和本地工具授权。默认的 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 通过预检和 SQLite 授权回调限制单条只读查询，默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
 - **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
@@ -57,6 +59,8 @@
 ---
 
 ## 系统架构
+
+六表分析先解析统计窗口、维度、指标和排名要求。明确的经营问题在双模型模式下也直接交给 SQL 专家。模型生成的原始结果经同库参考查询核对后，再计算百分比、名次和环比。显式开启内置分析时，程序直接执行受控模板，复用同一只读执行器和渲染逻辑，未识别的问题会提示能力范围。
 
 销售查询动作返回 `SalesQueryResult`，主模型和规划器收集执行记录。Web 在 HTTP 输出时把结果转换成原有的 JSON 表格。拒绝和超时仍保留执行明细。
 
@@ -205,7 +209,19 @@ DataPilot-Agent/
 │   │   └── sql_feedback.py        # 生成授权范围内的修订提示
 │   ├── agents/                     # MainAgent、PlannerAgent、SQLAnalystAgent、Clarifier、Verifier、DateAgent 等
 │   ├── action/                     # ActionExecutor、ActionSpec、SQL/Clarify/Verify/Monthly/Render/Tool 动作
+│   │   └── commerce_render.py      # 按统计窗口展示排行、比率与环比
+│   ├── evaluation/                 # 独立评测命令和三题公开样例
+│   │   ├── __main__.py            # 命令行入口
+│   │   ├── cases.py               # 用例读取与固定响应
+│   │   ├── runner.py              # 会话隔离、执行和逐轮记录
+│   │   ├── judge.py               # 结果、范围和展示判分
+│   │   ├── oracle.py              # 独立 Python 逐行计算
+│   │   ├── snapshots.py           # 六种边界快照
+│   │   ├── metrics.py             # 任务与轮次分母、调用和延迟
+│   │   ├── checkpoint.py          # 运行清单与中断恢复
+│   │   └── report.py              # 汇总与脱敏报告
 │   ├── resource/                   # 资源协议、注册校验、角色授权与只读执行
+│   │   ├── commerce.py            # 六表建库、固定样本、批量生成与逐笔对账
 │   │   ├── dialect.py             # SQLite 日期与空值函数建议
 │   │   ├── schema.py              # 授权表列、主键和关联元数据
 │   │   ├── registry.py            # 资源注册与冻结
@@ -219,12 +235,15 @@ DataPilot-Agent/
 │   │   ├── execution_memory.py    # 根请求 SQL 结果、候选状态与失败集
 │   │   └── session_memory.py      # 三层记忆聚合与根请求释放
 │   ├── verification/               # 风险评估、复查策略与隔离探针
-│   │   ├── metrics.py              # 六项销售指标与计量单位
+│   │   ├── product.py             # 全期单品净销售额参考查询
+│   │   ├── metrics.py              # 两表与六表指标、粒度和单位
+│   │   ├── commerce_spec.py        # 解析分析维度、期限、排行和澄清
+│   │   ├── commerce_reference.py   # 业务口径提示与受控查询
 │   │   ├── semantic_spec.py        # 单次查询的口径和时间约束
 │   │   ├── sql_analysis.py         # SQLite AST 风险识别
 │   │   ├── reference.py            # 受控参考 SQL 构建
 │   │   ├── semantic_validator.py   # 完整结果比对与证据分级
-│   │   └── semantic_probe.py       # 双快照构造和独立预期计算
+│   │   ├── semantic_probe.py       # 双快照构造和独立预期计算
 │   │   └── sales.py               # 销售指标、日期边界及参考结果核验
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
@@ -234,11 +253,11 @@ DataPilot-Agent/
 │   └── qa.py                       # ChatSession 统一会话与单题调用入口
 ├── scripts/                        # 命令行与服务入口脚本
 │   ├── demo.py                     # 零密钥 CPU 离线演示入口
-│   ├── init_demo_db.py             # 初始化或增量补全演示 SQLite 数据库
+│   ├── init_demo_db.py             # 数据集选择、建库与已有数据复核
 │   ├── chat.py                     # 单模型命令行单题 / 交互式问答入口
 │   ├── web_chat.py                 # 启动本机网页对话服务（127.0.0.1:7860）
 │   └── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
-├── data/                           # 本地 SQLite 演示库目录（自动生成 data/demo.db）
+├── data/                           # 本地演示库 demo.db 和 commerce.db
 └── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
 ```
 
@@ -254,6 +273,10 @@ DataPilot-Agent/
 | **硬件依赖** | 仅 CPU，无需 GPU | 需另启本机推理服务（如 `DataPilot-RL` / `vLLM`，通常需 GPU） | 仅 CPU，需可访问 HTTPS 模型接口 |
 | **模型与密钥** | 无需模型权重或 API Key（内置 Mock） | 回环地址推理服务（`127.0.0.1`），无需外部密钥 | OpenAI / Anthropic 兼容 API Key；双模型主模型需支持 `tools` / `tool_calls` |
 | **适用入口** | `scripts/demo.py`、`scripts/trace.py` | `scripts/chat.py`、`scripts/web_chat.py`（本地查询模式） | `scripts/chat.py`、`scripts/web_chat.py`（双模型对话模式） |
+
+离线分析使用 `--dataset commerce --offline-analysis`，无需配置模型和密钥。只开放本地查询，不能在同一进程中切换到双模型。移除 `--offline-analysis` 后使用原有模型服务，模型失败不会自动切换到内置查询。
+
+初始化、CLI 和 Web 共用 `--dataset demo`（默认）或 `--dataset commerce`。Web 启动后固定使用所选数据集，切换时重启服务并新建对话。SDK 使用 `SQLiteResource("data/commerce.db", dataset="commerce")` 打开已生成的扩展库。生成数据不需要模型服务。
 
 ### 2. 克隆仓库与安装依赖
 
@@ -374,7 +397,33 @@ WHERE o.day >= '2025-03-01' AND o.day < '2025-04-01'
 
 </details>
 
+可选的六表库使用固定种子 42。首次初始化生成 2025 年 3,000 笔订单，重复运行逐行复核，发现差异时停止并保留原文件。
+
+```bash
+python -X utf8 scripts/init_demo_db.py --dataset commerce
+```
+
+预期输出包含 `commerce-v1`、6,037 条明细、3,013 条退款和净销售额 54,730,796 分。
+
 ### 第二步：命令行单题与多轮交互问答
+
+无需密钥即可核对四类分析。以下命令使用完整演示库。
+
+```bash
+python -X utf8 scripts/chat.py --dataset commerce --offline-analysis "2025年商品销量前5名"
+python -X utf8 scripts/chat.py --dataset commerce --offline-analysis "哪个品类退款金额率最高"
+python -X utf8 scripts/chat.py --dataset commerce --offline-analysis "2025年期间复购率"
+python -X utf8 scripts/chat.py --dataset commerce --offline-analysis "最近三个完整月走势如何"
+```
+
+可核对的结果为商品 F 销量 427 件，食品退款金额率 13.95%，期间复购 492/499 人（98.60%）。2025 年 10～12 月净额依次为 43,395.31、48,143.53 和 42,869.56 元。
+
+配置模型服务后，可用以下问题核对六表库。全年商品 A 实付 18,000 分，退款 1,500 分，净额为 165.00 元。
+
+```bash
+python -X utf8 scripts/chat.py --dataset commerce "商品 A 的净销售额是多少？"
+```
+
 
 配置好 `.env` 后，使用 [`scripts/chat.py`](scripts/chat.py) 直接调用 SQL 专家（不经过 `MainAgent`）：
 
@@ -407,10 +456,18 @@ exit
 
 ### 第三步：启动本机网页对话（支持双模型协作）
 
-启动本机 SQL 推理服务并完成 `.env` 配置（`LLM_PROVIDER=local`；如需双模型模式另填 `OPENAI_*` 配置）后，启动本机网页服务：
+仅体验内置指标时，可执行以下命令，打开 `http://127.0.0.1:7860` 后选择本地查询，输入“哪个品类退款率最高”，再补充“退款金额率”。
+
+```bash
+python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis
+```
+
+若使用模型生成，先关闭同端口的离线服务。启动本机 SQL 推理服务并完成 `.env` 配置（`LLM_PROVIDER=local`；如需双模型模式另填 `OPENAI_*` 配置）后，启动本机网页服务：
 
 ```bash
 python -X utf8 scripts/web_chat.py
+# 如需六表库，停止上面的服务后运行
+python -X utf8 scripts/web_chat.py --dataset commerce
 ```
 
 在浏览器打开 `http://127.0.0.1:7860`，可实时查看调用步骤、生成 SQL、表格结果与资源调用统计：
@@ -450,6 +507,45 @@ print(session.ask("那 4 月呢？"))
 ---
 
 ## 业务核对与验证体系
+
+### 六表库的统计口径与验收范围
+
+`users` 关联订单，`categories` 关联商品。每笔 `orders` 包含一至多条 `order_items`，每条明细对应一个 `products` 商品。明细实付已含数量。按订单统计时先按 `order_id` 汇总退款，按商品或品类统计时先按 `item_id` 汇总退款，再左连接对应明细。净额按下单日归属，包含次月或次年的成功退款。
+
+固定两单样本的商品 A、B 净额分别为 105.00 元和 40.00 元。完整库另有一笔 2 月商品 A 实付 60.00 元。单品核对覆盖“商品 A 的净销售额是多少？”这类全期问题。订单级查询沿用兼容的单月和双月核对，原两表反例探针只在 `demo` 使用。六表库按以下规则处理经营问题。
+
+| 分析 | 口径与展示 |
+| :--- | :--- |
+| 商品排行 | 销量按已支付件数，未推算退货件数。“卖得最好”先澄清指标。按指标降序、编号升序，同值并列，最多返回指定项数 |
+| 品类贡献 | 同期品类净额除以整体净额。跨品类的订单和人数须重新去重 |
+| 两种退款率 | 退款金额率以实付为分母，退款订单率以品类内去重订单数为分母。显示分子、分母与百分比 |
+| 用户 | 购买人数按用户去重。客单价为实付除以订单数。统计期内至少两单计为复购，复购率以同期购买人数为分母 |
+| 月度趋势 | 演示库最后完整月为 2025 年 12 月，最近三个月为 10～12 月。按月列出实付、退款、净额、订单及相对上月的变化额和变化率 |
+
+默认分析窗口为演示数据年。支持明确年月、季度、半年和最近 1～12 个完整月。分母为零显示“不可计算”，缺月或前月缺失显示“缺数据”。内置分析只处理已定义的指标和粒度，复杂筛选、按排名指代和连续下钻仍有限制。金额先以整数分计算，展示为元。
+
+### Day07 六表基线
+
+2026-12-28 使用 `commerce-v1`、本机 `sft-v3-e2`、`sql-local-v1`、策略 F、每题最多生成两次。40 道 SQL 单题按四类各 10 道，另有 10 段多轮任务和 10 道澄清或拒绝题。10 道留出单题未用于提示调试。除基础库外，候选还要在分次退款、同额、跨月、零金额与空月、并列、复购六份数据上复用同一条 SQL。
+
+| 运行路径 | 首次正确 | 最终正确 | 所有快照正确 | 多轮完成 |
+| :--- | :---: | :---: | :---: | :---: |
+| 真实模型首次基线 | 1/40 | 1/40 | 1/40 | 1/10 |
+| 修正字段诊断、补充关联提示后复测 | 4/40 | 4/40 | 3/40 | 3/10 |
+| 固定响应回放 | 40/40 | 40/40 | 40/40 | 10/10 |
+| 内置分析 | 40/40 | 40/40 | 40/40 | 10/10 |
+
+**真实模型限制**　复测中商品、品类、趋势均为 0/10，用户为 4/10。留出题 1/10。应答的 58 轮中有 47 轮未答。澄清 7/7，拒绝 5/5。推荐先用内置分析验证支持范围，模型生成仍需逐题检查。
+
+<details><summary><b>点击展开：复测未通过题号与主要原因</b></summary>
+
+- `product-01` 至 `product-10` 全部失败，出现明细关联、字段归属、SQL 执行和结果核对问题。
+- `category-01` 至 `category-10` 全部失败，出现超行数、未知字段、别名错误、执行错误与权限拒绝。
+- `user-03/04/06/07/08/10` 失败，涉及复购和多指标统计。`user-02` 在基础库正确，零金额与缺月快照未通过。
+- `trend-01` 至 `trend-10` 最终均被拒绝，部分初次候选返回月份行但未通过口径核对。
+- `multi-03/04/05/06/07/09/10` 未完成。首轮失败时不能继承未经核验的主题。`multi-02/08` 在基础库完成，末轮在零金额与缺月快照未通过。
+
+</details>
 
 ### Day05 本机真实推理
 
@@ -563,6 +659,10 @@ SQL 通过授权预检后，程序分析外连接、重复计数、金额去重�
 
 </details>
 
+六表库的单品核对复用当前请求的权限、快照和执行缓存。追踪中 `sql_purpose=reference` 标记参考查询，实际执行计入 `sql_calls`，命中缓存计入 `cache_hits`，不计入 `probe_calls`。
+
+六表经营分析只在核验成功或内置查询成功后确认条件。支持“那 2 月呢”等同维度追问及排名口径补充。内置查询标记为 `templates`，模型调用数为零。评测器另行计算标准答案和回放快照，这些操作不计入用户请求成本。
+
 ### 2. 离线链路追踪与故障排查
 
 v3 的 `semantic.decision` 记录 `VERIFIED`、`MISMATCH`、`UNVERIFIED`、`NOT_APPLICABLE` 或 `VERIFICATION_ERROR`。只有已核验的业务结果可确认主题。汇总分别统计语义核验、冲突、修订、参考查库与探针调用。`semantic_elapsed_ms` 统计解析、分析、比对和决策阶段，探针单独计时。
@@ -606,6 +706,17 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 
 ## 运行测试
 
+安装后可运行内置三题评测。第二题先生成错误字段再修复，第三题故意以退款次数冒充退款金额，预期首轮 1/3、最终 2/3、修复 1/2。零分母为 N/A。首轮和最终 SQL 正确率均保留超时与未答题。
+
+```bash
+python -X utf8 -m datapilot_agent.evaluation
+# 模拟在一题后中断，将下一行的 RUN_ID 替换为命令输出的目录名
+python -X utf8 -m datapilot_agent.evaluation --limit 1
+python -X utf8 -m datapilot_agent.evaluation --resume RUN_ID
+```
+
+本地报告位于 `reports/agent-eval/<run_id>/`，包含运行清单、逐题 JSONL、失败记录、汇总 JSON 与中文报告。仅复用配置、题库和快照一致的完整任务，配置发生变化时新建目录。多轮按完整会话计分。模型调用、查库、参考、缓存和探针单独计数，缺失 Token 标记未知。完整题库和原始记录仅本地保留。
+
 公开仓库可通过离线演示和追踪查询检查安装、只读执行与结果渲染，无需模型服务或密钥。
 
 ```bash
@@ -618,6 +729,16 @@ python -X utf8 scripts/trace.py show --last --format text
 以下命令仅适用于保留本地测试集和配套评测脚本的开发环境。先运行 `python -m pip install -e ".[test]"` 安装测试依赖。
 
 ```bash
+# 六表 60 个任务。依次运行固定响应、内置查询、本机模型
+python -X utf8 -m datapilot_agent.evaluation --suite commerce
+python -X utf8 -m datapilot_agent.evaluation --suite commerce --provider templates
+python -X utf8 -m datapilot_agent.evaluation --suite commerce --provider local
+# --category 可选 product、category、user、trend、multi、control
+python -X utf8 -m unittest tests.test_day07 -v
+
+# 七类业务场景、CLI 与 Web 入口、六表对账、权限和单品核验
+python -X utf8 -m unittest tests.test_end_to_end tests.test_commerce -v
+
 # 语义约束、反例、修订、记忆和评测隔离
 python -X utf8 -m unittest tests.test_semantic_spec tests.test_sql_analysis tests.test_semantic_probe tests.test_day052 tests.test_semantic_integration tests.test_semantic_validator tests.test_semantic_repair -v
 

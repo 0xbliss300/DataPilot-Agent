@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" role="img" aria-labelledby="title desc">
   <title id="title">DataPilot-Agent 查询流程</title>
-  <desc id="desc">ChatSession 和 Team 解析月份并生成 SQL，命中缓存或只读查询后检查结果。可修复错误在预算内返回生成阶段。</desc>
+  <desc id="desc">ChatSession 和 Team 解析指标和月份，由模型或内置模板生成 SQL，命中缓存或只读查询后检查结果。可修复错误在预算内返回生成阶段。</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
       <path d="M0 0 L8 4 L0 8 Z" fill="#506987"/>
@@ -28,7 +28,7 @@
   </g>
   <g font-family="system-ui, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-size="20" fill="#182f4b">
     <text x="202" y="54">ChatSession → Team 解析月份</text>
-    <text x="202" y="146">SQLAnalyst 调用客户端生成 SQL</text>
+    <text x="202" y="146">模型生成 SQL 或选择内置模板</text>
     <text x="202" y="238">校验响应、诊断 SQL 并检查缓存</text>
     <text x="568" y="81" fill="#116651" font-weight="bold">命中缓存</text>
     <text x="568" y="114">复用查询结果</text>

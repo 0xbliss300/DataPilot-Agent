@@ -66,14 +66,15 @@ def bind_session_resources(resource: SQLResource, execution: ExecutionConfig) ->
     registry = ResourceRegistry()
     registry.register(resource)
     schema = SchemaResource({} if policy is None else policy.allowed_columns,
-                            functions=policy.allowed_functions if policy else ())
+                            functions=policy.allowed_functions if policy else (), dataset=policy.dataset if policy else "demo")
     registry.register(schema)
     if policy is not None:
         execution = replace(execution, sql_timeout=min(execution.sql_timeout, policy.timeout_seconds),
                             max_rows=min(execution.max_rows, policy.max_rows))
         effective = replace(policy, timeout_seconds=execution.sql_timeout, max_rows=execution.max_rows)
-        probe = ProbeResource(effective)
-        registry.register(probe)
+        probe = ProbeResource(effective) if policy.dataset == "demo" else None
+        if probe is not None:
+            registry.register(probe)
     else:
         effective = ResourcePolicy(allowed_tables=frozenset(), allowed_functions=frozenset())
         probe = None

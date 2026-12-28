@@ -105,6 +105,9 @@ class ChatClient(ModelIdentity):
         self._verified.set(False)
         content = json.dumps(dict(question=request.question, schema=request.schema,
                                   rules=request.rules, feedback=request.feedback), ensure_ascii=False)
+        system = SYSTEM
+        if any(table.startswith("order_items(") for table in request.schema):
+            system = SYSTEM.replace("退款先按 order_id 汇总再左连接订单", "退款先按 item_id 汇总再左连接明细")
         messages = [{"role": "user", "content": content}]
         body = dict(model=self.model, messages=messages)
         if self.provider in ("local", "vllm"):
@@ -116,11 +119,11 @@ class ChatClient(ModelIdentity):
         elif self.provider == "anthropic":
             endpoint = "/messages"
             headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01"}
-            body.update(system=SYSTEM, max_tokens=2048)
+            body.update(system=system, max_tokens=2048)
         else:
             endpoint = "/chat/completions"
             headers = {"Authorization": f"Bearer {self.key}"}
-            messages.insert(0, {"role": "system", "content": SYSTEM})
+            messages.insert(0, {"role": "system", "content": system})
         try:
             with httpx.Client(timeout=timeout, transport=self.transport, trust_env=self.provider not in ("local", "vllm")) as client:
                 response = client.post(self.base + endpoint, headers=headers, json=body)

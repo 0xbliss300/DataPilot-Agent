@@ -30,6 +30,9 @@ from ..agents.verifier import VerifierAgent
 from ..memory.session_memory import AgentMemory
 from ..memory.types import BusinessState
 from ..resource.base import QueryDenied, validate_request_schema
+from ..verification.product import product_reference
+from ..verification.commerce_reference import OfflineAnalysis, reference as commerce_sql
+from ..action.commerce_render import present
 from ..verification.policy import Policy
 from ..verification.sales import UNVERIFIED, verify_period
 
@@ -135,6 +138,7 @@ class AgentTeam:
             policy=self.policy, probe_resource=self.probe_resource,
         )
 
+        self.candidate_schema = self.actions.schema
         # 调用方可安装更窄的权限守卫。若诊断元数据无法准确代表它，保留原拒绝路径。
         policy = self.actions.sql.resource_policy
         self.validate_candidates = self.sql_validation and policy is not None and all(
@@ -190,7 +194,7 @@ class AgentTeam:
 
         if self.validate_candidates and payload.purpose == "candidate":
             try:
-                failure = sql.validate(self.context, payload, self.actions.schema)
+                failure = sql.validate(self.context, payload, self.candidate_schema)
             except QueryDenied as exc:
                 on_denied(exc)
                 return ActionOutput.denied(str(exc))
@@ -356,7 +360,22 @@ class AgentTeam:
                         return self._finish(request, plan, reply, turn)
                 self.state.business_state = plan.state
                 question = plan.resolved_question
-                if plan.intent == "monthly":
+                if isinstance(self.agent.client, OfflineAnalysis):
+                    if not (self.actions.schema.is_commerce and plan.state and plan.state.commerce_group):
+                        self.state.stop_reason = "UNSUPPORTED"
+                        self.state.stage = "DONE"
+                        return self._finish(request, plan, AgentMessage(
+                            "analyst", "内置分析仅支持商品、品类、用户和月度趋势，请明确时间、指标和维度。"), turn)
+                    # 同一动作守卫执行白名单模板，不计模型调用，也不把模板与自身比较。
+                    self.state.candidate_id = f"{ctx.request_id}#a1"
+                    self.state.stage = "EXECUTE"
+                    if self.emit:
+                        self.emit("SQLAnalystAgent", "使用内置指标查询")
+                    result = self.execute_sql(SQLInput(commerce_sql(plan.state), self.state.candidate_id))
+                    data = self._expect_action(result, ActionStatus.SUCCESS).data
+                    self.state.evidence_verified = True
+                    reply = self._analysis_reply(plan.state, data, offline=True)
+                elif plan.intent == "monthly":
                     reply = self._monthly_reply(request, plan)
                 else:
                     reply = self._generate(replace(request, question=question))
@@ -547,11 +566,30 @@ class AgentTeam:
                 warnings = (UNVERIFIED, *warnings)
         return review, warnings, ""
 
+    def _analysis_reply(self, state, data, *, offline=False):
+        self.state.display_result, note = present(state, data)
+        if offline:
+            note = "内置分析，未调用模型。" + note
+        return AgentMessage("analyst", self._render(RenderInput(self.state.display_result, summary=note)))
+
     def _generate(self, request, *, raw=False):
         """每轮复核候选结果；月度核对可单独取得原始 QueryResult。"""
         agent, state = self.agent, self.state
         if not raw:
             request = self._prepare_semantics(request)
+        # 授权检查使用完整会话快照，模型仅看到解析后的必要连接路径。
+        schema = self.actions.schema
+        analysis = state.business_state
+        if not (schema.is_commerce and analysis and analysis.commerce_group):
+            analysis = None
+        if schema.is_commerce:
+            # 全店去重只需 orders.user_id，按地区统计才需要 users。
+            scope = "订单统计" if analysis and analysis.commerce_group == "user" else request.question
+            view = self.candidate_schema = schema.for_question(scope)
+            request = replace(request, schema=view.tables(), rules=view.prompt_rules(self.context.prompt_version))
+        if analysis:
+            analysis_sql = commerce_sql(analysis)
+        product_sql = product_reference(request.question, schema)
         loop_guard = self.loop_guard
         while True:
             self._check_budget()
@@ -581,13 +619,42 @@ class AgentTeam:
                             check.update(status="failed", error_code=review.code)
                     if review.approved and raw:
                         return output.data
-                    if self.semantic_validation and review.approved:
+                    if analysis and review.approved:
+                        state.stage = "VERIFY"
+                        with self.span("review", agent="VerifierAgent") as event:
+                            expected = self._period_reference(analysis_sql)
+                            actual = output.data
+                            valid = (len(actual.columns)==len(expected.columns) and actual.rows==expected.rows
+                                     and all(type(x) is type(y) for a,b in zip(actual.rows,expected.rows)
+                                             for x,y in zip(a,b)))
+                            event["approved"] = state.evidence_verified = valid
+                            if not valid:
+                                event.update(status="failed",error_code="METRIC_MISMATCH")
+                                review = AgentReviewInfo(False,"METRIC_MISMATCH")
+                                hint = "请核对日期、分组、输出列顺序与去重，金额保留整数分。"
+                        if valid:
+                            return self._analysis_reply(analysis, actual)
+                    elif product_sql and review.approved:
+                        state.stage = "VERIFY"
+                        with self.span("review", agent="VerifierAgent") as event:
+                            expected = self._period_reference(product_sql).rows
+                            rows = output.data.rows
+                            state.evidence_verified = rows == expected and (
+                                rows[0][0] is None or type(rows[0][0]) is int)
+                            event["approved"] = state.evidence_verified
+                            warnings = ()
+                            if not state.evidence_verified:
+                                event.update(status="failed", error_code="METRIC_MISMATCH")
+                                review = AgentReviewInfo(False, "METRIC_MISMATCH")
+                                hint = "按商品名称筛选，按明细汇总退款并左连接，返回一行一列整数分。"
+                    elif self.semantic_validation and review.approved and not schema.is_commerce:
                         review, warnings, hint = self._semantic_review(request, candidate_sql, output.data, review)
                     else:
                         review, warnings, hint = self._verify_candidate(request, candidate_sql, output.data, review)
                     business = state.business_state
                     target = business or self.planned
-                    if review.approved and not self.semantic_validation and target and target.target:
+                    if (review.approved and target and target.target
+                            and (not self.semantic_validation or schema.is_commerce)):
                         state.stage = "VERIFY"
                         with self.span("review", agent="VerifierAgent") as event:
                             verified = verify_period(target, candidate_sql, output.data, self._period_reference)
@@ -599,6 +666,14 @@ class AgentTeam:
                                 hint = "请核对指标、下单日期范围、退款汇总粒度与分组维度"
                             elif verified is None:
                                 warnings = (UNVERIFIED, *warnings)
+                    if review.approved and schema.is_commerce and not product_sql and not state.evidence_verified:
+                        warnings = (UNVERIFIED,)
+                    if review.approved and product_sql:
+                        value = output.data.rows[0][0]
+                        summary = "" if value is None else f"净销售额为 {value // 100}.{value % 100:02d} 元。"
+                        content = self._render(RenderInput(output.data, metric="净销售额",
+                                                          display_unit="分", summary=summary))
+                        return AgentMessage("analyst", content, review)
                     if review.approved:
                         content = self._render(RenderInput(
                             output.data, warnings=warnings,

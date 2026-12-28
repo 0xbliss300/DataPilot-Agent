@@ -45,6 +45,8 @@ class BusinessState:
     year: int | None = None
     month: int | None = None
     baseline_month: int | None = None
+    commerce_group: str = ""
+    top: int = 0
 
     def __post_init__(self):
         object.__setattr__(self, "dimensions", tuple(self.dimensions))

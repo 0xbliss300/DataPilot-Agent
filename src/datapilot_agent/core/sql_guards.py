@@ -73,7 +73,7 @@ class PermissionGuardMiddleware(AgentMiddleware):
         self.policy = policy
         self.allowed_actions = frozenset(allowed_actions)
         self.allowed_tables = frozenset(
-            SchemaResource.columns if allowed_tables is None else allowed_tables
+            (policy.allowed_tables if policy else SchemaResource.columns) if allowed_tables is None else allowed_tables
         )
 
     def before_action(self, context, action, payload):

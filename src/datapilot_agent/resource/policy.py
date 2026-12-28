@@ -18,12 +18,20 @@ class ResourcePolicy:
     timeout_seconds: float = 2.0
     read_only: bool = True
 
+    dataset: str = "demo"
+
+    @classmethod
+    def for_dataset(cls, dataset, **limits):
+        """按可信数据集定义初始化权限上限，角色可进一步收紧。"""
+        columns = SchemaResource(dataset=dataset).columns
+        return cls(frozenset(columns), columns, dataset=dataset, **limits)
+
     def __post_init__(self):
         if (self.read_only is not True or type(self.max_rows) is not int or not 1 <= self.max_rows <= 100
                 or type(self.timeout_seconds) not in (int, float) or not 0 < self.timeout_seconds <= 2):
             raise ValueError("资源必须只读且限制在 2 秒、100 行以内")
         tables, funcs = frozenset(self.allowed_tables), frozenset(self.allowed_functions)
-        source = SchemaResource.columns
+        source = SchemaResource(dataset=self.dataset).columns
         if not tables <= source.keys() or not funcs <= FUNCTIONS:
             raise ValueError("超出表或函数授权范围")
         columns = {}
@@ -45,4 +53,5 @@ class ResourcePolicy:
                                for t, cols in self.allowed_columns.items()},
                               self.allowed_functions & other.allowed_functions,
                               self.allowed_tools & other.allowed_tools,
-                              min(self.max_rows, other.max_rows), min(self.timeout_seconds, other.timeout_seconds))
+                              min(self.max_rows, other.max_rows), min(self.timeout_seconds, other.timeout_seconds),
+                              dataset=self.dataset)

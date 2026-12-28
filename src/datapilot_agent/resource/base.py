@@ -42,7 +42,7 @@ def resolve_sql_policy(resource) -> ResourcePolicy | None:
         raise QueryDenied("SQL 资源策略无效")
     schema = getattr(resource, "schema", None)
     if schema is not None:
-        expected = SchemaResource(policy.allowed_columns)
+        expected = SchemaResource(policy.allowed_columns, dataset=policy.dataset)
         if (not isinstance(schema, SchemaResource)
                 or schema.info != expected.info or schema.describe() != expected.describe()
                 or schema.allowed_columns() != expected.allowed_columns() or schema.rules != expected.rules):

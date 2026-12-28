@@ -49,7 +49,9 @@ def build_prompt(request, version):
                 lines.append(rule)
     elif fallback or version.endswith("schema-v2"):
         # 只对明确的订单查询缩小模型可见范围。保留权限校验时的完整授权快照。
-        order_only = (any(t.startswith("orders(") for t in request.schema)
+        order_only = (not any("允许函数 " in r for r in request.rules)
+                      and all(t.startswith(("orders(", "refunds(")) for t in request.schema)
+                      and any(t.startswith("orders(") for t in request.schema)
                       and re.search(r"订单|下单|实付|orders|paid_cents", question, re.I)
                       and not re.search(r"退|净|扣|返款|返还|冲销|refund|\bnet\b", question, re.I))
         if order_only:

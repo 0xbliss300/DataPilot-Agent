@@ -13,7 +13,7 @@ _AGENTS = frozenset("""Web MainAgent PlannerAgent AgentTeam SalesTool ClarifierA
                       RenderAction ToolAction""".split())
 _AGENT_NAMES = frozenset({"main", "planner", "sql_analyst", "date", "tool"})
 _TOOL_NAMES = frozenset({"query_sales", "compare_months", "month_offset"})
-_PROVIDERS = frozenset({"mock", "local", "rl", "vllm", "openai", "anthropic", "dual", "unknown"})
+_PROVIDERS = frozenset({"mock", "local", "rl", "vllm", "openai", "anthropic", "dual", "templates", "unknown"})
 _BOOL = set("""ok cache_hit model_verified read_only executed triggered eligible completed selected
               counterexample warning revised_unverified approved""".split())
 _COUNT = set("""turn attempt input_tokens output_tokens max_attempts max_rows main_calls replans tool_calls

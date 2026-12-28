@@ -3,7 +3,7 @@ import sys
 
 import httpx
 
-from init_demo_db import DB, initialize
+from init_demo_db import DB, add_dataset, prepare
 from datapilot_agent.qa import ChatSession, online_settings
 from datapilot_agent.resource.sqlite_db import SQLiteResource
 
@@ -13,19 +13,27 @@ def main():
     parser.add_argument("question", nargs="?")
     parser.add_argument("--strategy", choices=("F", "H", "I"), help="执行修复、随机复查或风险复查")
     parser.add_argument("--request-timeout", type=float, help="整轮请求上限（秒）")
+    add_dataset(parser)
+    parser.add_argument("--offline-analysis", action="store_true", help="仅在 commerce 上使用内置分析，不调用模型")
     args = parser.parse_args()
     try:
-        client, config = online_settings(DB.parents[1], strategy=args.strategy, request_timeout=args.request_timeout)
+        if args.offline_analysis:
+            from datapilot_agent.verification.commerce_reference import OfflineAnalysis
+            if args.dataset != "commerce":
+                parser.error("--offline-analysis 需要 --dataset commerce")
+            client, config = OfflineAnalysis(), None
+        else:
+            client, config = online_settings(DB.parents[1], strategy=args.strategy, request_timeout=args.request_timeout)
     except httpx.InvalidURL:
         parser.error("BASE_URL 格式有误")
     except ValueError as exc:
         parser.error(str(exc))
-    if not DB.exists():
-        initialize(DB)
-    limits = config.execution
-    db = SQLiteResource(DB, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
-    session = ChatSession(client, db, config=config)
-    print(session.settings(), file=sys.stderr)
+    path, version = prepare(args.dataset)
+    from datapilot_agent.core.config import ExecutionConfig
+    limits = config.execution if config else ExecutionConfig()
+    db = SQLiteResource(path, dataset=args.dataset, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
+    session = ChatSession(client, db, config=config, request_timeout=args.request_timeout)
+    print(f"dataset={args.dataset} version={version}", session.settings(), file=sys.stderr)
     if args.question is None:
         print(f"{client.provider} / {client.model} · 输入 /reset 开启新会话，exit 退出")
     while True:

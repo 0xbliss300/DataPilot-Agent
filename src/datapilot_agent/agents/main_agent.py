@@ -10,6 +10,7 @@ from time import monotonic, perf_counter
 from ..action.clarify_action import clarify_spec
 from ..action.executor import ActionExecutor
 from ..action.payloads import RenderInput
+from ..verification.product import product_reference
 from ..action.render_action import RenderAction, metric_input
 from ..action.results import RenderResult, SalesQueryResult
 from ..action.sales_actions import MonthlyPlanAction, SalesQueryAction, execute_sales_tool
@@ -119,7 +120,8 @@ class SalesTool(Agent):
                     # 一般查询只显示表格外的复查警告，月度核对保留计算结论。
                     decision = self.session.last_state.decision
                     warning = decision and decision.verdict == "error"
-                    reply = reply.splitlines()[-1] if verifying or warning or UNVERIFIED in reply else ""
+                    reply = reply.splitlines()[-1] if (verifying or warning or UNVERIFIED in reply
+                                                        or self.session.last_state.display_result) else ""
                     if reply.startswith("|") or reply == "没有匹配记录":
                         reply = ""
             except (ValueError, RuntimeError, TimeoutError) as exc:
@@ -146,7 +148,7 @@ class SalesTool(Agent):
             table = replace(table, rows=tuple(sorted(candidate_table.rows)))
         elif reason == "SUCCESS" and not state.monthly_source:
             # 单月参考查询只用于比较，不覆盖用户查询的列名或行序。
-            table = candidate_table
+            table = state.display_result or candidate_table
         if reason == "SUCCESS" and self.evidence is not None:
             business = state.business_state
             self.evidence.append(SalesEvidence(scope_from(question, context, business), business, table,
@@ -281,7 +283,7 @@ class MainAgent(Agent):
             return self._stop_preflight(context, question, emit, pipeline, outcome, None)
         if outcome.status in ("need_clarification", "unsupported") or (
                 outcome.status == "success" and resolved and (
-                    resolved.intent == "cancel" or (resolved.state and resolved.state.is_followup)
+                    resolved.intent == "cancel" or (resolved.state and (resolved.state.is_followup or resolved.state.commerce_group))
                 )):
             return self._direct(context, question, emit, outcome)
         return self._run_main(
@@ -350,6 +352,11 @@ class MainAgent(Agent):
                 required = scope_from(question, context, resolved.state if resolved else None)
                 work.needs_data = explicit_data_request(question, required)
                 reply = self._run_tools(context, question, emit, work, tool, tool_executor)
+                # 旧的月份/指标范围无法区分商品 A 与 B。单品请求必须取得同一商品的核验证据。
+                product = product_reference(question, self.session.schema)
+                if product and work.completed and (len(work.results) != 1 or not work.results[0].verified
+                        or product_reference(work.results[0].question, self.session.schema) != product):
+                    raise ContractViolationError("METRIC_MISMATCH", "实际查询与指定商品不匹配，请重新查询。")
                 reply = self._check_and_commit(context, turn, reply, resolved, required, work, tool_executor)
             except (AgentError, RuntimeError, TimeoutError, ValueError) as exc:
                 work.completed = False
@@ -397,7 +404,7 @@ class MainAgent(Agent):
         # 默认主模型包含完整销售规则。字段收紧时只提供当前授权描述。
         schema = self.session.schema
         system = SYSTEM if schema.supports_full_sales else (
-            "只能通过 query_sales 查询以下授权范围，信息不足请澄清。\n" + schema.to_prompt())
+            "只能通过 query_sales 查询以下授权范围，单品净额请原样传递完整问题，信息不足请澄清。\n" + schema.for_question(question).to_prompt())
         messages = [dict(role="system", content=system), *self.history,
                     dict(role="user", content=question)]
 

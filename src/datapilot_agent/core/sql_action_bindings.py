@@ -33,12 +33,13 @@ def bind_sql_actions(analyst, *, state, span, clock, policy, probe_resource=None
         raise AgentConfigurationError("SQL 资源授权在流程绑定后变更")
     sql = analyst.action.bind(state=state, span=span, clock=clock, resource_policy=sql_policy)
     schema = SchemaResource({} if sql_policy is None else sql_policy.allowed_columns,
-                            functions=sql_policy.allowed_functions if sql_policy else ())
+                            functions=sql_policy.allowed_functions if sql_policy else (),
+                            dataset=sql_policy.dataset if sql_policy else "demo")
     probe = probe_resource
     if probe is not None:
         if sql_policy is None or probe.policy.restrict(sql_policy) != probe.policy:
             raise AgentConfigurationError("探针资源策略超出业务 SQL 资源授权")
-    elif sql_policy is not None:
+    elif sql_policy is not None and sql_policy.dataset == "demo":
         probe = ProbeResource(sql_policy)
     verify = VerifyAction(state, policy, span=span, clock=clock, resource=probe)
     clarify = clarify_spec()

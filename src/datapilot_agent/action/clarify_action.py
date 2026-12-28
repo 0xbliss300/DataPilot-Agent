@@ -45,9 +45,40 @@ class ClarifyAction:
         text = re.sub(r"\s+", "", payload.question).rstrip("？?。")
         if is_denied_question(text):
             return ActionOutput.denied("仅允许查询已授权的订单和退款字段。")
-        if re.search(r"品类|商品分类|order_items|products", text, re.I):
-            return ActionOutput.unsupported("当前演示库缺少商品和订单明细，暂不支持品类分析。")
-        if re.search(r"退款时间|退款日|退款发生|退款月|退款成功日", text):
+        columns = payload.allowed_columns or {}
+        if "order_items" in columns:
+            from ..verification.commerce_spec import resolve
+            from ..verification.commerce_reference import instruction
+            try:
+                analysis = resolve(text, payload, context.permission_version)
+            except ValueError:
+                return ActionOutput.need_clarification("请提供有效的时间范围和排名数量。",
+                                                       data=ClarifyResult(missing_fields=("target",)))
+            if analysis:
+                state, missing = analysis
+                # 参考模板只在完整授权下启用，限制角色不能借提示或反馈获得隐藏列。
+                if columns != SchemaResource(dataset="commerce").columns:
+                    return ActionOutput.denied("当前授权不足以核对该分析。")
+                if missing:
+                    return ActionOutput.need_clarification(missing, data=ClarifyResult(
+                        missing_fields=("metric",),pending=PendingClarification(state,("metric",))))
+                return ActionOutput.success(ClarifyResult(state=state, resolved_question=instruction(state),
+                                                          cancel_pending=bool(payload.pending)))
+        # 六表专用指标不能作为旧版订单口径的继承条件。
+        if payload.confirmed and payload.confirmed.commerce_group:
+            payload = replace(payload, confirmed=None)
+        if payload.pending and payload.pending.state.commerce_group and not re.fullmatch(
+                r"取消|算了|不用了|取消澄清|取消查询|取消刚才的问题|换个?话题|不查了|/cancel",text):
+            payload = replace(payload, pending=None)
+        if re.search(r"品类|商品|产品|order_items|products|categories", text, re.I):
+            if not {"products", "order_items"} <= columns.keys():
+                return ActionOutput.unsupported("当前演示库缺少商品和订单明细，暂不支持商品或品类分析。")
+            # 商品条件不能被旧版月份解析器改写成全店查询。
+            return ActionOutput.success(ClarifyResult(resolved_question=payload.question,
+                                                      cancel_pending=bool(payload.pending)))
+        if re.search(r"地区|购买人数|复购|用户数|客户数", text) and "users" not in columns:
+            return ActionOutput.unsupported("当前演示库缺少用户维度。")
+        if "refund_day" not in columns.get("refunds", ()) and re.search(r"退款时间|退款日|退款发生|退款月|退款成功日", text):
             return ActionOutput.unsupported("演示库未记录退款时间，仅支持按下单日归属退款。")
         cancel = bool(payload.pending)
         if re.fullmatch(r"取消|算了|不用了|取消澄清|取消查询|取消刚才的问题|换个?话题|不查了|/cancel", text):

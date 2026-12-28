@@ -36,11 +36,13 @@ class Conversations:
     """单卡串行请求，最多保留 32 个会话的追问上下文。"""
 
     def __init__(self, client, db, main_factory=None, *, trace_path=None, request_timeout=None, clock=None,
-                 config=None, reference_date=None, timezone="Asia/Shanghai"):
-        if client.provider != "local":
+                 config=None, reference_date=None, timezone="Asia/Shanghai", dataset="demo"):
+        from .verification.commerce_reference import OfflineAnalysis
+        if client.provider != "local" and not (dataset == "commerce" and isinstance(client, OfflineAnalysis)):
             raise ValueError("网页仅使用本地 SQL 模型，请设置 LLM_PROVIDER=local")
         self.client, self.db, self.main_factory = client, db, main_factory
         self.trace_path = trace_path
+        self.dataset = dataset
         self.config = config
         self.reference_date, self.timezone = reference_date, timezone
         self.request_timeout = (config.request_timeout if config else 120.0) if request_timeout is None else request_timeout
@@ -86,6 +88,8 @@ class Conversations:
             if sid and sid not in self.sessions:
                 return {"error": "会话已过期，请新建对话。"}
             if not sid:
+                if dual and self.client.provider == "templates":
+                    return {"error": "内置分析模式请使用本地查询。"}
                 main = self.main_client() if dual else None
                 if dual and not main:
                     return {"error": "请先配置支持工具调用的 OPENAI_* 接口。"}
@@ -93,8 +97,8 @@ class Conversations:
                 limits = self.config.execution if self.config else None
                 session = ChatSession(
                     self.client,
-                    SQLiteResource(self.db, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
-                    if limits else SQLiteResource(self.db),
+                    SQLiteResource(self.db, dataset=self.dataset, timeout_seconds=limits.sql_timeout, max_rows=limits.max_rows)
+                    if limits else SQLiteResource(self.db, dataset=self.dataset),
                     config=self.config, reference_date=self.reference_date, timezone=self.timezone,
                     request_timeout=self.request_timeout,
                     clock=self.clock,
@@ -135,9 +139,9 @@ class Conversations:
             self.lock.release()
 
 
-def make_server(client, db, port=7860, main_factory=None, *, trace_path=None, config=None):
+def make_server(client, db, port=7860, main_factory=None, *, trace_path=None, config=None, dataset="demo"):
     """绑定回环接口，限制 Host 和来源，拒绝跨站调用。"""
-    chats = Conversations(client, db, main_factory, trace_path=trace_path, config=config)
+    chats = Conversations(client, db, main_factory, trace_path=trace_path, config=config, dataset=dataset)
 
     class Handler(BaseHTTPRequestHandler):
         def send(self, value, status=200, mime="application/json"):

@@ -5,7 +5,7 @@ import sqlite3
 from .sql_precheck import _collect_ctes, checked_tokens
 from ..resource.dialect import FOREIGN_FUNCTIONS
 from ..resource.errors import QueryDenied
-from ..resource.schema import SALES, SchemaResource
+from ..resource.schema import CATALOG
 from ..resource.sqlite_db import authorize
 
 
@@ -50,14 +50,15 @@ def diagnose(sql, schema, policy):
     tokens = checked_tokens(sql, allowed_tables=policy.allowed_tables,
                             allowed_functions=policy.allowed_functions | FOREIGN_FUNCTIONS)
     names = {t.value.lower() for t in tokens if t.kind in ("WORD", "IDENT")}
-    hidden = {c for t, cols in SchemaResource.columns.items()
-              for c in cols if c not in schema.columns.get(t, ())}
+    tables = CATALOG[policy.dataset].tables
+    # 提示词省略的表不等于禁止访问的表。共用 id/name 时按真实角色授权判断。
+    hidden = {c.name for t in tables for c in t.columns if c.name not in policy.allowed_columns.get(t.name, ())}
     _, headers = _collect_ctes(tokens)
     foreign = next((t.value.lower() for i, (t, following) in enumerate(zip(tokens, tokens[1:]))
                     if i not in headers and t.kind in ("WORD", "IDENT") and t.value.lower() in FOREIGN_FUNCTIONS
                     and following == ("PUNCT", "(")), "")
     with closing(sqlite3.connect(":memory:")) as db:
-        for table in SALES.tables:
+        for table in tables:
             columns = ", ".join(f"{c.name} {c.dtype}" for c in table.columns)
             db.execute(f"CREATE TABLE {table.name} ({columns})")
         # 占位只让 EXPLAIN 能走完授权检查，业务连接从不注册这些函数。

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..verification.sql_analysis import Analysis
+    from ..resource.types import QueryResult
 from ..resource.stats import ResourceStats
 from ..action.results import ReviewDecision
 
@@ -25,6 +26,7 @@ class RunState:
     cache_hits: int = 0
     stop_reason: str = ""
     monthly_source: str = ""
+    display_result: "QueryResult | None" = None
     evidence_verified: bool = False
     semantic_spec: SemanticSpec | None = None
     analysis: "Analysis | None" = None
