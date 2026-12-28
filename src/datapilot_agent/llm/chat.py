@@ -61,6 +61,12 @@ class ChatClient(ModelIdentity):
         """显式模型与供应商优先，地址和密钥只从环境或指定配置文件读取。"""
         config = {**dotenv_values(path, interpolate=False), **os.environ}
         provider = (provider or config.get("LLM_PROVIDER") or "").strip().lower()
+        if provider in ("rl", "vllm"):
+            from .rl_http_client import RLHttpClient
+            from .vllm_client import VLLMClient
+            cls = RLHttpClient if provider == "rl" else VLLMClient
+            return cls(model or config.get(provider.upper() + "_MODEL"),
+                       config.get(provider.upper() + "_BASE_URL") or "http://127.0.0.1:8000/v1")
         if provider == "local":
             return cls(provider, model or config.get("LOCAL_MODEL") or "sft-v3-e2",
                        config.get("LOCAL_BASE_URL") or "http://127.0.0.1:8000/v1", "")
@@ -78,6 +84,13 @@ class ChatClient(ModelIdentity):
 
         return cls(provider, model or required("MODEL"), required("BASE_URL"), required("API_KEY"))
 
+    def local_prompt(self, request):
+        lines = ["只输出一条完整的 SQLite 查询，不加说明或代码围栏。", *request.schema, *request.rules]
+        if request.feedback:
+            lines.append("请修正上次查询：" + json.dumps(request.feedback, ensure_ascii=False))
+        lines.append("问题：" + request.question)
+        return "\n".join(lines)
+
     def generate(self, request, *, timeout=60):
         self.last_usage = (None, None)
         self._verified.set(False)
@@ -85,16 +98,11 @@ class ChatClient(ModelIdentity):
                                   rules=request.rules, feedback=request.feedback), ensure_ascii=False)
         messages = [{"role": "user", "content": content}]
         body = dict(model=self.model, messages=messages)
-        if self.provider == "local":
+        if self.provider in ("local", "vllm"):
             # Transformers 与 vLLM 共用同一请求。沿用 SFT 的单条用户消息格式。
             endpoint = "/chat/completions"
             headers = {}
-            lines = ["只输出一条完整的 SQLite 查询，不加说明或代码围栏。",
-                     *request.schema, *request.rules]
-            if request.feedback:
-                lines.append("请修正上次查询：" + json.dumps(request.feedback, ensure_ascii=False))
-            lines.append("问题：" + request.question)
-            messages[0]["content"] = "\n".join(lines)
+            messages[0]["content"] = self.local_prompt(request)
             body.update(temperature=0, max_tokens=256, stream=False)
         elif self.provider == "anthropic":
             endpoint = "/messages"
@@ -105,7 +113,7 @@ class ChatClient(ModelIdentity):
             headers = {"Authorization": f"Bearer {self.key}"}
             messages.insert(0, {"role": "system", "content": SYSTEM})
         try:
-            with httpx.Client(timeout=timeout, transport=self.transport, trust_env=self.provider != "local") as client:
+            with httpx.Client(timeout=timeout, transport=self.transport, trust_env=self.provider not in ("local", "vllm")) as client:
                 response = client.post(self.base + endpoint, headers=headers, json=body)
                 response.raise_for_status()
             data = response.json()

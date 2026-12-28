@@ -224,6 +224,9 @@ DataPilot-Agent/
 │   ├── chat.py                     # 单模型命令行单题 / 交互式问答入口
 │   ├── web_chat.py                 # 启动本机网页对话服务（127.0.0.1:7860）
 │   ├── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
+│   ├── day05.py                    # 本机 HTTP 一致性与等预算回放
+│   ├── day05_cases.py              # 固定业务案例与判分预期
+│   ├── day05_reference.py          # 配套 RL 环境离线生成
 │   └── run_eval.py                 # 九组对照评测入口（脚手架）
 ├── data/                           # 本地 SQLite 演示库目录（自动生成 data/demo.db）
 ├── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
@@ -285,6 +288,8 @@ LOCAL_MODEL=sft-v3-e2
 
 | `LLM_PROVIDER` | 协议 | 在 `.env` 中填写的必填项 |
 | :--- | :--- | :--- |
+| `vllm` | 本机 Chat Completions，要求响应确认模型别名 | `VLLM_MODEL`、`VLLM_BASE_URL` |
+| `rl` | 本机原生 `/v1/sql/generate`，校验请求编号、模型及停止原因 | `RL_MODEL`、`RL_BASE_URL` |
 | `openai` | Chat Completions | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` |
 | `anthropic` | Messages | `ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_API_KEY` |
 
@@ -426,6 +431,22 @@ print(session.ask("那 4 月呢？"))
 
 ## 业务核对与验证体系
 
+### Day05 本机真实推理
+
+配套的 DataPilot-RL 使用 FastAPI 和 Transformers 提供 Chat Completions。两个本机客户端的地址都以 `/v1` 结尾。配套服务使用 `vllm` 协议入口，原生 `rl` 客户端需要另行提供对应路由。保持旧版 `local` 配置也可正常对话。
+
+在 Agent 环境运行以下命令。需要同级 DataPilot-RL 仓库、CUDA、配套 RL 环境、基座和适配器。脚本会先离线生成，再启动临时回环服务，退出时关闭该进程。
+
+```powershell
+$rlPython = Join-Path (Split-Path $env:CONDA_PREFIX) 'datapilot-rl/python.exe'
+python -X utf8 scripts/day05.py --rl-python $rlPython --adapter artifacts/sft-v3/sft-v3-e2
+```
+
+五条固定样例在独立的四表训练提示下比较输入 Token、停止原因、SQL 和执行结果。实际执行仍限两表只读库。修复样例注入固定错误反馈。两轮真实问答与八条开发回放使用两表业务提示。八条是两个月份各四种问法，不能据此推断策略收益。H 与 I 从首轮成功且可复查的共同题集各选 30% 向下取整，随机种子 42，批次 I 使用风险排序。单独的两轮链路将阈值设为 0 以验证探针。
+
+默认写入 `reports/serving-parity.jsonl`、`reports/serving-v1/live-trace.jsonl` 和 `reports/serving-v1/summary.json`，复跑可用 `--output` 指定新的报告目录。服务一致性与业务正确率分开统计，双方均失败不计执行一致。
+
+
 单月订单数、实付金额、退款金额、净销售额和月度计划会检查指标、日期区间和分组粒度。命中内置模板可省去额外查库。其他可核验的写法通过同一授权、预算和缓存执行参考查询，额外访问计入 `sql_calls`，复用计入 `cache_hits`。发现冲突后在原有尝试预算内修订，重复错误触发熔断。
 
 这套核验只覆盖受支持的销售口径。无法确认的结构化查询会提示“查询口径尚未充分核验”，保留之前确认的业务条件。即使参考值相同，也不能证明任意复杂 SQL 语义等价。
@@ -538,6 +559,8 @@ python -X utf8 scripts/trace.py show --last --file reports/demo-trace.jsonl --fo
 所有自动化回归测试均使用模拟模型与临时 SQLite 数据库，**无需 API 密钥、GPU 或外部模型服务**。请先安装测试依赖 `python -m pip install -e ".[test]"`，然后在仓库根目录运行：
 
 ```bash
+python -X utf8 -m unittest tests.test_day05 tests.test_llm_clients tests.test_local -v
+
 # 跨组件最终验收，覆盖真实临时 SQLite 与模拟模型
 python -X utf8 -m unittest tests.test_final_acceptance -v
 
