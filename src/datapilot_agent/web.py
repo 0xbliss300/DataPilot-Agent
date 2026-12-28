@@ -20,6 +20,7 @@ from .resource.sqlite_db import SQLiteResource
 
 STATIC = Path(__file__).with_name("web_static")
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
+          "/marked.umd.js": ("marked.umd.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 

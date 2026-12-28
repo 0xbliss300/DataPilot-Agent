@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DataPilot · 数据对话</title>
-<link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+<link rel="stylesheet" href="/style.css"><script defer src="/marked.umd.js"></script><script defer src="/app.js"></script>
 </head>
 <body>
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg"><defs>
@@ -12,11 +12,14 @@
 <symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></symbol>
 <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
 <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+<symbol id="sales" viewBox="0 0 24 24"><path d="M3 19h18M5 15v-4m7 4V4m7 11V8"/></symbol>
+<symbol id="order" viewBox="0 0 24 24"><path d="M4 7h16l1 14H3L4 7Zm5 2V5a3 3 0 0 1 6 0v4"/></symbol>
+<symbol id="trend" viewBox="0 0 24 24"><path d="m3 17 6-7 5 4 7-9m-7 0h7v7"/></symbol>
 </defs></svg>
 <aside>
 <div class="brand"><svg><use href="#logo"/></svg>DataPilot</div>
 <button id="new"><svg><use href="#plus"/></svg>新对话</button>
-<small>本页对话</small><nav></nav>
+<small>本页对话记录</small><nav></nav>
 <section><strong><svg><use href="#db"/></svg>演示数据库</strong>
 <details><summary>订单　orders</summary>id · 订单编号<br>day · 下单日期<br>paid_cents · 实付金额（分）</details>
 <details><summary>退款　refunds</summary>order_id · 订单编号<br>cents · 退款金额（分）</details>
@@ -27,26 +30,33 @@
 <div id="notice" hidden></div>
 <div id="scroll">
 <div id="welcome">
-<svg class="art" viewBox="0 0 150 102" aria-hidden="true">
-<ellipse cx="74" cy="88" rx="58" ry="7" fill="#dbf2ec"/>
-<g stroke="#097369" stroke-width="2.4" stroke-linejoin="round">
-<path d="M40 26v46c0 20 70 20 70 0V26" fill="#80d6bf"/>
-<path d="M40 26v24c0 21 70 21 70 0V26" fill="#b9efdc"/>
-<ellipse cx="75" cy="26" rx="35" ry="14" fill="#e1fff2"/>
-<path d="M53 46v5m0 16v5" stroke-linecap="round"/>
-<path d="M115 33q1 18 16 19-15 2-16 19-3-17-17-19 14-1 17-19Z" fill="#ffda78"/>
-<path d="M29 12q1 9 9 10-8 1-9 10-2-9-10-10 8-1 10-10Z" fill="#fff"/>
-</g></svg>
+<div class="hero">
+<svg class="art" viewBox="0 0 520 220" aria-hidden="true">
+<circle cx="345" cy="93" r="58" fill="#ffd88c"/>
+<path fill="#b6e2dd" d="M20 170 134 121 161 127 202 105 300 144 391 111 416 117 520 66V220H20Z"/>
+<path fill="#84cfc7" d="M110 173 167 140 232 160 365 136 462 91 520 119V220H110Z"/>
+<path fill="#4cb5ae" d="M0 162Q130 143 257 159T520 140V220H0Z"/>
+<path fill="#158e8c" d="M0 190Q100 163 274 180T520 158V220H0Z"/>
+<path fill="#126e76" d="M60 220Q284 178 365 191T520 179V220Z"/>
+<g stroke="#fff" stroke-width="2" opacity=".68"><path d="M115 171h57m184-4h49m-43 7h18m-175 16h52m143 16h39m-242-11h12"/></g>
+<g transform="translate(225 18)">
+<path d="M45 13V140" stroke="#124855" stroke-width="3"/>
+<path d="M46 13h31l-31 11" fill="#fe9357"/>
+<path d="M40 28Q13 62 -26 130L40 122Z" fill="#fff"/>
+<path d="M40 28Q20 92 40 122L-26 130Q26 110 40 28" fill="#cdeeed"/>
+<path d="M51 40 105 129 51 122Q63 86 51 40" fill="#fffaf0"/>
+<path d="M-38 135H116L96 151H-19Z" fill="#104653"/>
+<path d="M-30 141H108" stroke="#ffbc64" stroke-width="3"/>
+</g>
+<path d="M134 74q7-4 13 3 2-9 12-10m244-13q7-4 13 3 2-9 12-10m-2 24q5-3 9 2 3-6 8-6" stroke="#247a81" stroke-width="2"/>
+</svg>
+<div class="intro"><div class="eyebrow"><svg><use href="#db"/></svg>电商演示库</div>
 <h1>今天想查什么数据？</h1>
-<p>演示库覆盖 2023 年 11 月至 2025 年 4 月的订单和退款。</p>
-<div id="samples">
-<button id="greet" hidden>你好，你能帮我分析哪些数据？</button>
-<button>2025年3月净销售额是多少？</button>
-<button>一共有多少笔订单？</button>
-<button>按月统计2025年3月和4月的净销售额</button>
-</div></div>
-<div id="log" aria-live="polite"></div></div>
-<footer><form><textarea maxlength="1000" rows="2" placeholder="输入数据问题，或继续追问…" aria-label="数据问题"></textarea>
+<p>可查询 2023 年 11 月至 2025 年 4 月的订单和退款。</p></div>
+</div>
+<div class="sampleHead"><strong>试试这些问题</strong><button id="more"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></svg>换一组</button></div>
+<div id="samples"></div></div><div id="log" aria-live="polite"></div></div>
+<footer><div id="follow" hidden></div><form><textarea maxlength="1000" rows="2" placeholder="输入数据问题，或继续追问…" aria-label="数据问题"></textarea>
 <div><span><svg><use href="#db"/></svg> SQLite · 只读</span><button aria-label="发送" id="send"><svg><use href="#up"/></svg></button></div></form>
 <div class="hint">Enter 发送　·　Shift + Enter 换行　·　金额默认以分为单位</div></footer>
 </main></body></html>

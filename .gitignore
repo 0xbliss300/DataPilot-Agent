@@ -42,3 +42,6 @@ reports/
 /tests/
 /scripts/day05*.py
 /scripts/run_eval.py
+
+# Local development plan
+/剩余开发计划.md
