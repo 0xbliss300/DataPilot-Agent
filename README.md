@@ -45,13 +45,14 @@
 
 ## 核心功能
 
+- **分析报告与导出**　同一轮核验结果可生成 Markdown 报告、UTF-8 CSV 明细和 Excel 工作簿。报告区分经营事实、可能解释和验证建议，保留原表步骤与行号。
 - **交互图表**　网页可在图表与原表之间切换。按月看趋势和变化，按商品看排行，按品类看完整净额占比。单值显示指标卡，金额与笔数分图显示。
 - **多轮下钻与变化拆解**　从品类排名进入商品明细，可换指标、限定地区或固定本期商品比较上月。两月分析依次核对总览、品类和商品，摘要引用步骤与行号。
 - **经营分析与评测**　支持商品排行、品类净额与退款率、购买人数与复购、月度趋势与环比。可选择内置查询或模型生成，独立评测分别报告每条路径的实际结果。
 - **数据集切换与单品核对**　默认使用两表库 `demo`。启动时选择 `commerce` 可查询六表合成数据，按商品明细扣除分次退款。全期单品净销售额使用独立参考查询核对。
 - **SQL 方言与字段诊断**　本机 SQL 模型生成的候选先在无业务数据的 SQLite 内存库中编译。遇到不兼容函数、字段归属错误或别名歧义时，Agent 在当前预算内请求模型修订。权限拒绝立即停止。
 - **受限只读执行与细粒度授权**：会话从 SQL 资源的 `ResourcePolicy` 派生模型可见字段、合成探针和本地工具授权。默认的 [`SQLiteResource`](src/datapilot_agent/resource/sqlite_db.py) 通过预检和 SQLite 授权回调限制单条只读查询，默认限时 2 秒、最多返回 100 行，权限拒绝立即终止。
-- **双路径协同与多月规划重试**：支持命令行 / SDK 直接进入 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
+- **双路径协同与多月规划重试**：支持命令行经 `SalesTool`、SDK 经 [`ChatSession`](src/datapilot_agent/qa.py) 的直接问答，也支持 [`MainAgent`](src/datapilot_agent/agents/main_agent.py) 主模型调度与 [`PlannerAgent`](src/datapilot_agent/agents/planner.py) 多月拆解（1~24 个月、最多 4 指标），缺月或口径异常时按预算局部重规划，缺失月份不补零。
 - **可选业务语义核验**：本机 `semantic-v3` 支持六项销售指标。程序解析时间、统计粒度、排序与空值约定，使用受控参考查询和可选的隔离反例检查候选。证据不足时提示用户并保留已确认的会话主题。
 - **可控 SQL 自修复与风险探针复查**：按预算限制 SQL 生成与修复次数，重复 SQL 触发同一错误即熔断；提供 `F / H / I` 三种复查策略，针对单月净销售额可通过隔离内存[探针](src/datapilot_agent/verification/probe.py)检测拆分退款、同额无退款订单与月末边界等高风险陷阱，发现反例即触发修订。
 - **三层会话记忆与自然追问**：按会话隔离对话轮次与业务条件，按根请求管理 SQL 结果和失败集。澄清读取已确认条件，主模型依据本轮成功委派核对用户指定的业务范围，根请求成功后统一确认。
@@ -62,17 +63,19 @@
 
 ## 系统架构
 
+`reporting` 在展示前冻结已核验表格、指标原值、统计范围和数据版本。预览和导出只读取该快照，不调用模型或查询数据库。
+
 六表分析先解析统计窗口、维度、指标和排名要求。明确的单步经营问题在双模型模式下直接交给 SQL 专家。两月净额变化分析由主模型通过 `plan_monthly` 确认月份和指标，程序验证后由 `PlannerAgent` 按实际编号下钻。内置模式直接执行固定计划。模型生成的原始结果经同库参考查询核对后，再计算百分比、名次和环比。显式开启内置分析时，程序直接执行受控模板，复用同一只读执行器和渲染逻辑，未识别的问题会提示能力范围。
 
 销售查询动作返回 `SalesQueryResult`，主模型和规划器收集执行记录。Web 保留原有的 JSON 表格，按业务口径为可视化结果附加原值、单位和维度。图表与表格共用同一次排序、排名和月份对齐，图表配置由程序生成。拒绝和超时仍保留执行明细。
 
 ### 1. 整体架构与调用流程
 
-![DataPilot-Agent 整体架构。主模型可直接委派查询或由 PlannerAgent 拆分任务，命令行直接进入 ChatSession。两条路径共用澄清、SQL 生成、只读执行和结果核对流程。](docs/agent-architecture.svg)
+![DataPilot-Agent 整体架构。主模型可直接委派查询或由 PlannerAgent 拆分任务，命令行经 SalesTool 进入 ChatSession。两条路径共用澄清、SQL 生成、只读执行和结果核对流程。](docs/agent-architecture.svg)
 
 > [查看大图](docs/agent-architecture.svg) · 实线表示调用或处理顺序，橙色虚线表示 SQL 修复，结果沿调用路径返回。
 
-- **直接问答路径**：命令行或 Python 代码通过 `ChatSession` 直接提交问题，跳过主模型调度，由 `UserProxyAgent` 转交 `SQLAnalystAgent` 与 `AgentTeam` 执行。
+- **直接问答路径**：命令行通过 `SalesTool` 调用 `ChatSession`，Python 代码可直接调用 `ChatSession`，跳过主模型调度，由 `UserProxyAgent` 转交 `SQLAnalystAgent` 与 `AgentTeam` 执行。
 - **主模型调度路径**：[`MainAgent`](src/datapilot_agent/agents/main_agent.py) 通过 [`MainClient`](src/datapilot_agent/llm/main_client.py) 判断直接回复、请求澄清或委派工具。单项查询与两月对比交给 `SalesTool`，多月分析先由 `PlannerAgent` 按指标拆解，再逐项调用并核对。
 
 | 主模型工具 | 输入参数 | 核心用途 |
@@ -255,6 +258,11 @@ DataPilot-Agent/
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
 │   │   └── sql_prompt.py          # 本机 SQL 提示模板与修订上下文
+│   ├── reporting/                  # 本轮已核验结果的报告与导出
+│   │   ├── __init__.py             # 统一导出入口
+│   │   ├── builder.py              # 不可变快照、指标口径和结论来源
+│   │   ├── service.py              # Markdown、CSV、ZIP 及防覆盖写入
+│   │   └── excel.py                # Excel 类型、样式与原生图表
 │   ├── visualization/              # 网页图表协议与选图规则
 │   │   ├── __init__.py             # 图表构建入口
 │   │   ├── builder.py              # 绑定来源行列、指标、单位与时间
@@ -267,6 +275,8 @@ DataPilot-Agent/
 │   │   ├── app.js                  # 问答、会话与表格
 │   │   ├── style.css               # 页面与 Markdown 样式
 │   │   ├── marked.umd.js           # 本地 Markdown 解析
+│   │   ├── reports.js              # 按会话和轮次预览、下载
+│   │   ├── reports.css             # 报告与移动端布局
 │   │   ├── charts.js               # 图表切换、提示框与实例回收
 │   │   ├── charts.css              # 图表、指标卡及小屏布局
 │   │   └── echarts.min.js          # 本地 Apache ECharts，许可与声明随附
@@ -278,7 +288,7 @@ DataPilot-Agent/
 │   ├── web_chat.py                 # 启动本机网页对话服务（127.0.0.1:7860）
 │   └── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
 ├── data/                           # 本地演示库 demo.db 和 commerce.db
-└── reports/                        # 本地运行生成的脱敏追踪日志（*-trace.jsonl / *-summary.jsonl）
+└── reports/                        # 本地追踪日志、评测结果、导出文件
 ```
 
 ---
@@ -297,6 +307,8 @@ DataPilot-Agent/
 离线分析使用 `--dataset commerce --offline-analysis`，无需配置模型和密钥。只开放本地查询，不能在同一进程中切换到双模型。移除 `--offline-analysis` 后使用原有模型服务，模型失败不会自动切换到内置查询。
 
 六表多步计划沿用请求超时、只读授权和单次查询行数限制，无需新增配置。网页响应在本地模式通过 `steps[]`、双模型模式通过 `tools[]` 返回已核对步骤，`step` 记录编号、依赖、预期输出和状态。
+
+Excel 导出使用 `openpyxl==3.1.5`，随项目依赖安装，无需安装 Office。已有环境请重新执行 `python -m pip install -e .`。
 
 图表随网页本地加载 Apache ECharts 6.0.0，许可与声明见 `web_static/echarts-LICENSE.txt`、`echarts-LICENSE-d3.txt` 和 `echarts-NOTICE.txt`。浏览器需支持 Canvas，运行时无需 CDN、Node.js 或新增 Python 依赖。
 
@@ -478,6 +490,14 @@ python -X utf8 scripts/chat.py
 exit
 ```
 
+**导出本轮分析**　使用完整演示库执行下列命令，指定目录下会生成 Markdown、Excel 和包含三份明细的 CSV 子目录，分别有 2、6、4 行数据。
+
+```bash
+python -X utf8 scripts/chat.py --dataset commerce --offline-analysis --export all --output-dir reports/exports "对比最近两个完整月，净销售额为什么下降？哪些品类影响最大？继续分析下降最多品类的前三款商品。"
+```
+
+`--export` 可选 `markdown`、`csv`、`excel`、`all`。目录默认是 `reports/exports`，同名文件自动追加序号。交互模式下输入 `/export excel` 或 `/export all` 导出当前结果，`/reset` 清空引用。
+
 ### 第三步：启动本机网页对话（支持双模型协作）
 
 仅体验内置指标时，可执行以下命令，打开 `http://127.0.0.1:7860` 后选择本地查询，输入“哪个品类退款率最高”，再补充“退款金额率”。
@@ -485,6 +505,8 @@ exit
 ```bash
 python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis
 ```
+
+输入上面的两月问题，在结果下方点击“预览报告”，选择 Excel、Markdown 或 CSV 并点击“下载”。单表直接下载带 UTF-8 BOM 的 CSV，多表打包为 ZIP。仅导出已核验的展示行，Top N 和其余合计按原表保留。下载的报告可能包含业务明细，请妥善保管。
 
 打开 `http://127.0.0.1:7860`，在内置分析模式点击“月度趋势”。使用完整演示库时，2025 年 12 月净额为 42,869.56 元，环比下降 10.95%。点击“金额变化”查看带正负号的柱状图，切换“表格”核对原值。点击“换一组”可查看复购率与地区分析。
 
@@ -560,6 +582,8 @@ print(session.ask("那 4 月呢？"))
 ---
 
 ## 业务核对与验证体系
+
+报告按步骤、数据行和列名标注来源。完整演示库中，实付变化 −5,952.39 元，退款减少贡献 +678.42 元，合计净额变化 −5,273.97 元。若退款增加，还需核对原因与商品批次。部分步骤失败时列明缺失章节，未核验结果不单独生成报告。Excel 汇总页后依次是趋势、品类、商品和口径说明，用户、地区等明细按需增页。金额按原列单位保留，百分比使用原始分子分母计算。零值保留，缺数据或不可计算的数值留空并标注批注。
 
 **六表经营变化核对**　目前支持相邻两个自然月，可限定华东、华北或华南。按下单日归属收入与退款，明细退款先按明细编号合并。程序以整数分检查每期实付减退款等于净额，再核对全店与品类、目标品类与商品的两期金额和差额。实付贡献为本期减基期，退款贡献为基期减本期。按变化额升序选择下降最多的品类，商品默认展示前三项及其余合计。全部品类均未下降时停止下钻。销量、金额可以加总，去重人数不做跨组累加。
 
@@ -726,6 +750,8 @@ SQL 通过授权预检后，程序分析外连接、重复计数、金额去重�
 
 v3 的 `semantic.decision` 记录 `VERIFIED`、`MISMATCH`、`UNVERIFIED`、`NOT_APPLICABLE` 或 `VERIFICATION_ERROR`。只有已核验的业务结果可确认主题。汇总分别统计语义核验、冲突、修订、参考查库与探针调用。`semantic_elapsed_ms` 统计解析、分析、比对和决策阶段，探针单独计时。
 
+网页的 `/api/chat` 最终响应可返回 `report_id`。向 `/api/reports/preview` POST 仅含 `session` 和 `report_id` 的 JSON 可读取 Markdown，向 `/api/reports/export` 另加 `format`（`markdown`、`csv` 或 `xlsx`）下载。快照仅在服务内存保留，最多 128 份，单份最多 20,000 个单元格且表格文本总量不超过 1,000,000 字节。会话被淘汰或服务重启后需重新分析。
+
 网页 `/api/chat` 的单次查询或 `tools[]` 可带 `visualization`，普通 JSON 与流式最终结果使用同一结构。每条系列的 `rows` 和 `column` 从零开始定位原表，`raw` 保存整数或分子分母对，`text` 保存同表显示值。六表经营分析的金额用分计算、按元显示，单品原始查询保留分。切换视图、图例和缩放只读取浏览器内已有结果，不增加模型调用或 SQL 执行次数。
 
 演示、命令行与网页入口分别将脱敏追踪写入 `reports/demo-trace.jsonl`、`reports/chat-trace.jsonl` 与 `reports/web-trace.jsonl`（并在同目录生成 `*-summary.jsonl`）。使用 [`scripts/trace.py`](scripts/trace.py) 可完全离线地排查任意请求（默认合并三个日志并输出 JSON，加 `--format text` 切换终端表格与调用树）：
@@ -802,6 +828,9 @@ python -X utf8 -m unittest tests.test_day08 -v
 
 # 图表原值、选图、空值、单值、双模型工具与本机 HTTP
 python -X utf8 -m unittest tests.test_day09 -v
+
+# 报告快照、三种文件回读、跨会话隔离与下载
+python -X utf8 -m unittest tests.test_day10 -v
 
 # 七类业务场景、CLI 与 Web 入口、六表对账、权限和单品核验
 python -X utf8 -m unittest tests.test_end_to_end tests.test_commerce -v

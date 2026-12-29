@@ -9,6 +9,7 @@ description = "Controllable e-commerce Text-to-SQL analysis agent paired with Da
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "openpyxl==3.1.5",
     "PyYAML>=6.0",
     "sqlglot==27.29.0",
     "python-dotenv>=1.0",

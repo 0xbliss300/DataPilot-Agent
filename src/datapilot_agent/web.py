@@ -7,6 +7,9 @@ from pathlib import Path
 from threading import Lock, TIMEOUT_MAX
 from time import monotonic, perf_counter
 from uuid import uuid4
+from urllib.parse import quote
+
+from .reporting import MIME, build_report, export, markdown
 
 import httpx
 
@@ -25,6 +28,8 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
           "/charts.css": ("charts.css", "text/css"),
           "/charts.js": ("charts.js", "text/javascript"),
           "/echarts.min.js": ("echarts.min.js", "text/javascript"),
+          "/reports.js": ("reports.js", "text/javascript"),
+          "/reports.css": ("reports.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -65,6 +70,8 @@ class Conversations:
         self.queue_tracer = Tracer(client.provider, clock=self.clock)
         self.sessions = OrderedDict()
         self.lock = Lock()
+        self.reports = OrderedDict()
+        self.report_lock = Lock()
 
     def main_client(self):
         """只读取本地配置，不向外部服务发送探活请求。"""
@@ -122,7 +129,11 @@ class Conversations:
                     MainAgent(main, session, request_timeout=self.request_timeout, clock=self.clock) if main else None,
                 )
                 if len(self.sessions) > 32:
-                    self.sessions.popitem(last=False)
+                    old, _ = self.sessions.popitem(last=False)
+                    with self.report_lock:
+                        for key in list(self.reports):
+                            if key[0] == old:
+                                del self.reports[key]
             self.sessions.move_to_end(sid)
             session, agent = self.sessions[sid]
             if dual != bool(agent):
@@ -139,10 +150,20 @@ class Conversations:
                 budget.check(self.clock())
                 if agent:
                     result = UserProxyAgent(agent).receive((question, emit, budget))
+                    items = result["tools"]
                     result["tools"] = [_web_query(item) for item in result["tools"]]
                 else:
-                    result = _web_query(SalesTool(session, emit, budget=budget).receive(question))
+                    items = [SalesTool(session, emit, budget=budget).receive(question)]
+                    result = _web_query(items[0])
                     result["main_calls"] = 0
+                report = build_report(question, items, result.get("reason", "SUCCESS"))
+                if report:
+                    with self.report_lock:
+                        self.reports[sid, report.id] = report
+                        if len(self.reports) > 128:
+                            self.reports.popitem(last=False)
+                    result.update(report_id=report.id, report_title=report.title,
+                                  report_missing=report.missing, report_tables=len(report.tables))
                 return dict(result, session=sid, events=events, elapsed=round(perf_counter() - start, 2))
             finally:
                 if self.trace_path is not None:
@@ -158,10 +179,12 @@ def make_server(client, db, port=7860, main_factory=None, *, trace_path=None, co
     chats = Conversations(client, db, main_factory, trace_path=trace_path, config=config, dataset=dataset)
 
     class Handler(BaseHTTPRequestHandler):
-        def send(self, value, status=200, mime="application/json"):
+        def send(self, value, status=200, mime="application/json", filename=None):
             data = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
             self.send_response(status)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Type", mime if filename else mime + "; charset=utf-8")
+            if filename:
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename, safe=""))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -193,14 +216,36 @@ def make_server(client, db, port=7860, main_factory=None, *, trace_path=None, co
                 return self.send(dict(model=client.model, online=online, main=main.model if main else None))
             self.send({}, 404)
 
+        def report(self, body):
+            preview = self.path.endswith("/preview")
+            fields = {"session", "report_id"} if preview else {"session", "report_id", "format"}
+            if (not isinstance(body, dict) or body.keys() != fields
+                    or not all(isinstance(v, str) for v in body.values())
+                    or not preview and body["format"] not in ("markdown", "csv", "xlsx")):
+                return self.send({"error": "报告请求参数无效。"}, 400)
+            # 只在查找快照时持锁，文件生成不占用问答队列。
+            with chats.report_lock:
+                report = chats.reports.get((body["session"], body["report_id"]))
+            if not report:
+                return self.send({"error": "报告已过期，请重新分析。"}, 404)
+            if preview:
+                return self.send({"markdown": markdown(report)})
+            try:
+                name, data = export(report, body["format"])
+            except (ValueError, OSError, ImportError):
+                return self.send({"error": "报告生成失败，请检查导出依赖后重试。"}, 500)
+            return self.send(data, mime=MIME[name.rsplit(".", 1)[1]], filename=name)
+
         def do_POST(self):
-            if not self.allowed() or self.path != "/api/chat":
+            if not self.allowed() or self.path not in ("/api/chat", "/api/reports/preview", "/api/reports/export"):
                 return self.send({}, 403)
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 8192 or self.headers.get_content_type() != "application/json":
                     raise ValueError
                 body = json.loads(self.rfile.read(size))
+                if self.path != "/api/chat":
+                    return self.report(body)
                 q, sid = body["question"], body.get("session", "")
                 dual = body.get("dual", False)
                 if type(dual) is not bool:

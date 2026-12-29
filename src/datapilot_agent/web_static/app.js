@@ -225,6 +225,7 @@ function render({q, data, events}) {
       data.events.some(e => e.name === 'compare_months') ? '月度汇总' : 'MainAgent');
   } else renderTool(data);
   if (data.reply) renderReply(data.reply);
+  if (data.report_id) renderReport(log, data);
   el(log, 'div', '主模型 ' + data.main_calls + ' 次　·　SQL 模型 ' + data.calls + ' 次　·　查库 ' + data.executions + ' 次　·　' + data.elapsed + ' 秒', 'meta');
 }
 

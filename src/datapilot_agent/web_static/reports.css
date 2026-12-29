@@ -1,0 +1,15 @@
+.report{margin:18px 0 8px;border:1px solid #c8e1de;border-radius:14px;background:#f3faf8;overflow:hidden;max-width:100%;color:#193e40}
+.report-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:14px 16px}
+.report-heading{display:grid;gap:3px;margin-right:auto;font-size:15px}
+.report-heading span,.report-status{font-size:12px;color:#426861}
+.report-heading .partial{color:#97460f}
+.report-status:not(:empty){padding:0 16px 10px;overflow-wrap:anywhere}
+.report-bar button,.report-bar select{font:inherit;font-size:14px;color:#08695e;border:1px solid #b7d3ce;background:white;border-radius:8px;padding:0 12px;height:36px;cursor:pointer}
+.report-bar .report-save{background:#096b60;color:white;border-color:#096b60;padding-inline:18px}
+.report-bar button:hover{box-shadow:0 2px 8px #094d4930}
+.report-bar :disabled{opacity:.55;cursor:progress}
+.report-preview{background:white;max-height:58vh;overflow:auto;padding:6px 22px 18px;line-height:1.7;font-size:14px;overflow-wrap:anywhere}
+.report-preview h1{font-size:21px;text-align:left;letter-spacing:normal;margin:14px 0}
+.report-preview h2{font-size:16px;border-top:1px solid #e1edeb;color:#096b60;padding-top:14px;margin:20px 0 10px}
+.report-preview p{margin:6px 0}
+@media(max-width:660px){.report-heading{width:100%}.report-bar{padding:12px;gap:6px}.report-bar button,.report-bar select{padding:0 7px;font-size:13px}.report-preview{padding-inline:12px}}

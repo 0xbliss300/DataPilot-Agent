@@ -59,7 +59,7 @@ class SalesTool(Agent):
         self.warning = self.revised_unverified = False
         self.clock = clock or session.clock
 
-    def receive(self, question, *, root_context=None, parent_context=None, clock=None, planned=None):
+    def receive(self, question, *, root_context=None, parent_context=None, clock=None, planned=None, full_reply=False):
         start = perf_counter()
         attempts = []
         table = None
@@ -116,7 +116,7 @@ class SalesTool(Agent):
                     emit=progress,
                     context=context, clock=clock, _planned=planned,
                 )
-                if table and root_context is None:
+                if table and root_context is None and not full_reply:
                     # 一般查询只显示表格外的复查警告，月度核对保留计算结论。
                     decision = self.session.last_state.decision
                     warning = decision and decision.verdict == "error"
@@ -125,6 +125,8 @@ class SalesTool(Agent):
                     if reply.startswith("|") or reply == "没有匹配记录":
                         reply = ""
             except (ValueError, RuntimeError, TimeoutError) as exc:
+                if full_reply:
+                    raise
                 timed_out = isinstance(exc, TimeoutError)
                 reply, table = str(exc), None
             state = self.session.last_state
@@ -156,7 +158,7 @@ class SalesTool(Agent):
         return SalesQueryResult(
             question=question,
             steps=state.steps if state else (),
-            reply=state.plan_summary if state and state.plan_summary else reply,
+            reply=state.plan_summary if not full_reply and state and state.plan_summary else reply,
             attempts=tuple(attempts),
             verified=bool(state and state.evidence_verified),
             display_state=state.business_state if state else None,
