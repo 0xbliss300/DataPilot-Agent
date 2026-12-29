@@ -54,6 +54,12 @@ class AgentMemory:
         """旧接口查询已确认的复杂单月模板。"""
         return self._business.topics
 
+    def restore(self, conv_id, confirmation, turns):
+        """只恢复已校验的确认条件和历史消息，执行缓存始终为空。"""
+        self._business.commit(conv_id, confirmation)
+        for turn in turns:
+            self.conversation.append(conv_id, **turn)
+
     def resolve(self, conv_id, question):
         """仅处理单月简短追问。缺少前文时返回 None，避免跨会话猜测。"""
         return resolve_question(self.business.snapshot(conv_id).topic, question)

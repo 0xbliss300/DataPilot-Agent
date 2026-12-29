@@ -28,6 +28,7 @@ htmlcov/
 # Local databases, logs & IDE files
 *.sqlite*
 *.db
+*.db-*
 *.log
 logs/
 .vscode/

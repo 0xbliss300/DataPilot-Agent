@@ -45,6 +45,8 @@
 
 ## 核心功能
 
+- **本机会话历史**　网页按更新时间列出对话，支持搜索、重命名、切换和删除。刷新或重启服务后可重新打开历史，查看图表与报告，继续按月份或商品追问。
+- **交互下钻**　在品类图表或明细表中点击品类，核对统计期、商品指标、地区和前几名后再发起查询。执行详情展示核验状态、耗时、缓存和可获得的 Token 用量。
 - **分析报告与导出**　同一轮核验结果可生成 Markdown 报告、UTF-8 CSV 明细和 Excel 工作簿。报告区分经营事实、可能解释和验证建议，保留原表步骤与行号。
 - **交互图表**　网页可在图表与原表之间切换。按月看趋势和变化，按商品看排行，按品类看完整净额占比。单值显示指标卡，金额与笔数分图显示。
 - **多轮下钻与变化拆解**　从品类排名进入商品明细，可换指标、限定地区或固定本期商品比较上月。两月分析依次核对总览、品类和商品，摘要引用步骤与行号。
@@ -62,6 +64,8 @@
 ---
 
 ## 系统架构
+
+Web 入口由 `Conversations` 管理活跃会话。启用历史后，`ConversationStore` 将会话写入独立的 SQLite 文件。恢复时先检查数据集与授权，再核对业务库快照，重建会话中的业务条件和可用消息。查询动作仍使用只读业务库。
 
 `reporting` 在展示前冻结已核验表格、指标原值、统计范围和数据版本。预览和导出只读取该快照，不调用模型或查询数据库。
 
@@ -239,6 +243,8 @@ DataPilot-Agent/
 │   │   ├── business_memory.py     # 会话确认、展示排名引用和待补充条件
 │   │   ├── types.py               # 时间范围、实体、排序、地区和版本
 │   │   ├── resolver.py            # 按会话合并显式与继承条件
+│   │   ├── conversation_store.py  # 本机会话库、事务、恢复和级联删除
+│   │   ├── snapshot_codec.py      # 展示快照、业务状态与报告编解码
 │   │   ├── conversation_memory.py # 对话轮次与可共享历史
 │   │   ├── evidence.py            # 本轮委派证据与根问题业务范围核对
 │   │   ├── execution_memory.py    # 根请求 SQL 结果、候选状态与失败集
@@ -269,12 +275,17 @@ DataPilot-Agent/
 │   │   ├── selector.py             # 按粒度和份额完整性选择图形
 │   │   ├── types.py                # 图表与数据系列类型
 │   │   └── validator.py            # 检查原值精度与对应行
-│   ├── web.py                      # 本机 HTTP 对话服务与内存会话管理
+│   ├── history_api.py              # 历史接口与品类下钻参数校验
+│   ├── web.py                      # 本机 HTTP 服务、活跃会话与历史恢复
 │   ├── web_static/                 # 网页对话前端界面、样式与实时步骤流展示
 │   │   ├── index.html              # 聊天页面与本地资源入口
 │   │   ├── app.js                  # 问答、会话与表格
 │   │   ├── style.css               # 页面与 Markdown 样式
 │   │   ├── marked.umd.js           # 本地 Markdown 解析
+│   │   ├── history.js              # 历史列表、搜索及会话操作
+│   │   ├── history.css             # 历史栏、分析进度和移动端抽屉
+│   │   ├── progress.js             # 真实事件映射、执行和核验摘要
+│   │   ├── drilldown.js            # 品类到商品的条件确认
 │   │   ├── reports.js              # 按会话和轮次预览、下载
 │   │   ├── reports.css             # 报告与移动端布局
 │   │   ├── charts.js               # 图表切换、提示框与实例回收
@@ -287,7 +298,7 @@ DataPilot-Agent/
 │   ├── chat.py                     # 单模型命令行单题 / 交互式问答入口
 │   ├── web_chat.py                 # 启动本机网页对话服务（127.0.0.1:7860）
 │   └── trace.py                    # 离线追踪日志查询、调用树还原、耗时统计与错误排查工具
-├── data/                           # 本地演示库 demo.db 和 commerce.db
+├── data/                           # 只读业务库 demo.db、commerce.db 与独立历史库 conversations.db
 └── reports/                        # 本地追踪日志、评测结果、导出文件
 ```
 
@@ -307,6 +318,8 @@ DataPilot-Agent/
 离线分析使用 `--dataset commerce --offline-analysis`，无需配置模型和密钥。只开放本地查询，不能在同一进程中切换到双模型。移除 `--offline-analysis` 后使用原有模型服务，模型失败不会自动切换到内置查询。
 
 六表多步计划沿用请求超时、只读授权和单次查询行数限制，无需新增配置。网页响应在本地模式通过 `steps[]`、双模型模式通过 `tools[]` 返回已核对步骤，`step` 记录编号、依赖、预期输出和状态。
+
+网页默认将对话和展示数据明文保存在本机 `data/conversations.db`，使用 Python 标准库 SQLite。适用于可信的本机单用户环境，请限制文件访问，不要在问题中粘贴密钥或敏感信息。一个历史库供一个 Web 进程使用。`--no-history` 可在本次启动时关闭历史读写，已保存的文件会保留。
 
 Excel 导出使用 `openpyxl==3.1.5`，随项目依赖安装，无需安装 Office。已有环境请重新执行 `python -m pip install -e .`。
 
@@ -381,6 +394,16 @@ LOCAL_MODEL=sft-v3-e2
 | 查询返回行数上限 | 100 | `DATAPILOT_MAX_ROWS` |
 | 每个 SQL 子任务生成次数上限 | 2 | `DATAPILOT_MAX_ATTEMPTS` |
 | 复查策略 / 风险阈值 / 复查比例 | `F` / `0.5` / `0.3` | `DATAPILOT_STRATEGY`、`DATAPILOT_RISK_THRESHOLD`、`DATAPILOT_PROBE_BUDGET_RATIO` |
+
+Web 入口同时读取 `configs/default.yaml` 的 `persistence` 分组。以下参数也适用于内置分析模式。
+
+| 配置键 | 默认值 | 用途 |
+| :--- | :---: | :--- |
+| `enabled` | `true` | 启用本机历史 |
+| `database` | `data/conversations.db` | 会话文件，相对路径从项目根目录计算 |
+| `max_active_sessions` | 32 | 内存活跃会话上限，允许 1 至 500 |
+| `history_page_size` | 20 | 每页历史条数，允许 1 至 500 |
+| `save_reports` | `true` | 保存报告快照，关闭时仅当前内存缓存可用 |
 
 命令 `python -X utf8 scripts/chat.py --strategy I --request-timeout 30 "查询订单数"` 将本轮 SQL 问答与修订的总时间预算设为 30 秒，核对与探针在适用时共用这份预算。网页端从等待模型队列开始计时，逾期返回结果会被框架丢弃并停止后续任务。
 
@@ -506,6 +529,16 @@ python -X utf8 scripts/chat.py --dataset commerce --offline-analysis --export al
 python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis
 ```
 
+**体验历史与下钻**　点击“月度趋势”，在追问区选择“上月各品类净销售额排行”。点击柱形或切换到表格点击品类，选择华东、净销售额和前 3 名。点击“开始分析”后下载报告。侧栏的“···”可重命名对话。手机上点击“历史”打开侧栏。
+
+刷新网页或重启同一服务后，从历史列表重新打开对话，输入“换成实付金额”，应保留原品类和华东筛选。若在品类排行后重新打开对话，可用“那11月呢”继续分析同一指标。展开“执行详情”查看用量和阶段时间，未上报的 Token 标为“未提供”。点击右上角服务状态可重新检测连接。
+
+临时关闭历史时使用以下启动命令。
+
+```bash
+python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis --no-history
+```
+
 输入上面的两月问题，在结果下方点击“预览报告”，选择 Excel、Markdown 或 CSV 并点击“下载”。单表直接下载带 UTF-8 BOM 的 CSV，多表打包为 ZIP。仅导出已核验的展示行，Top N 和其余合计按原表保留。下载的报告可能包含业务明细，请妥善保管。
 
 打开 `http://127.0.0.1:7860`，在内置分析模式点击“月度趋势”。使用完整演示库时，2025 年 12 月净额为 42,869.56 元，环比下降 10.95%。点击“金额变化”查看带正负号的柱状图，切换“表格”核对原值。点击“换一组”可查看复购率与地区分析。
@@ -516,7 +549,7 @@ python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis
 | 全年各品类净额占比 | 环形图 | 整体净额 547,307.96 元 |
 | 2025年期间复购率 | 指标卡 | 492 / 499，98.60% |
 
-在内置分析模式点“连续下钻”，然后按下表逐轮追问。完整演示库将 2025 年 12 月作为最近完整月。输入“取消”可放弃待补条件，输入 `/reset` 可清空会话。
+在内置分析模式点“连续下钻”，然后按下表逐轮追问。完整演示库将 2025 年 12 月作为最近完整月。输入“取消”可放弃待补条件，启用历史时，网页输入 `/reset` 会保留消息和报告并清空追问条件。关闭历史时该命令新建内存会话。
 
 | 顺序 | 输入 | 可核对的结果 |
 | :---: | :--- | :--- |
@@ -582,6 +615,8 @@ print(session.ask("那 4 月呢？"))
 ---
 
 ## 业务核对与验证体系
+
+品类下钻使用已核验表格的品类编号和当期时间范围，图表按来源行定位。提交前可修改指标、地区和 Top N。后端校验维表编号、支持的时间表达、指标、地区与 1 至 100 的名次数量，再走原问答与只读核验流程。对比结果下钻默认查看本期商品排行。
 
 报告按步骤、数据行和列名标注来源。完整演示库中，实付变化 −5,952.39 元，退款减少贡献 +678.42 元，合计净额变化 −5,273.97 元。若退款增加，还需核对原因与商品批次。部分步骤失败时列明缺失章节，未核验结果不单独生成报告。Excel 汇总页后依次是趋势、品类、商品和口径说明，用户、地区等明细按需增页。金额按原列单位保留，百分比使用原始分子分母计算。零值保留，缺数据或不可计算的数值留空并标注批注。
 
@@ -714,6 +749,16 @@ SQL 通过授权预检后，程序分析外连接、重复计数、金额去重�
 | [`BusinessMemory`](src/datapilot_agent/memory/business_memory.py) | 每会话最多 1 份已确认条件与 1 份待补充条件 | 已确认条件为结构化业务状态或受权限约束的复杂单月模板。澄清仅通过 `BusinessReader` 读取，根请求通过 `BusinessStore` 提交。显式输入优先于继承及默认值，每轮复核权限 |
 | [`ExecutionMemory`](src/datapilot_agent/memory/execution_memory.py) | 单次根请求及其子任务 | 同会话、根请求、快照、权限版本、资源身份和行数上限下，去首尾空白后的相同 SQL 可复用执行结果。失败集按子任务隔离，根请求退出时统一清理 |
 
+网页端的历史记录与模型可读的近期上下文分开保存。每轮开始先写占位，结束后在同一事务提交展示结果、已确认条件和可选报告。启动时将上次未完成的轮次标为中断。恢复不会重放动作、SQL、探针、临时缓存或待澄清条件。双模型模式下直接由本地处理的轮次仍只供本地使用。执行 SQL 和详细错误仅在当前响应中展示。
+
+| 操作 | 结果 |
+| :--- | :--- |
+| 新建 | 保留旧会话，首次提问时建立新记录 |
+| 重置分析条件 | 保留展示历史和报告，后续追问从空上下文开始 |
+| 删除 | 确认后删除该会话与关联快照，已下载的文件仍由用户保管 |
+| 数据版本变化 | 允许查看原结果与已保存报告，需要新建对话重新查询 |
+| 授权变化 | 隐藏授权不匹配的会话，拒绝读取和接续 |
+
 六表业务快照保留上次实际展示的实体编号与名称。按展示次序解析“第一名”，并列时按编号升序。上次成功结果为空、引用有歧义或数据版本变化时先澄清。切换数据库会重置会话。多步计划中的子查询不独立提交条件，追踪中可查看 `planner.run`、`planner.query`、`planner.check` 和分批时的 `planner.replan`。
 
 纯概念问题可直接解释，同时要求实际数字的问题必须取得查询证据。主模型按月份、比较关系和分组粒度核对工具结果。对可识别的单指标结果按指标归并，同口径冲突时停止确认，一致时由程序渲染，保留空表、NULL 和零的区别。只有根请求可以确认业务条件，提交前再次检查预算和授权。复杂单月追问仍兼容受权限限制的原问题模板。
@@ -750,7 +795,23 @@ SQL 通过授权预检后，程序分析外连接、重复计数、金额去重�
 
 v3 的 `semantic.decision` 记录 `VERIFIED`、`MISMATCH`、`UNVERIFIED`、`NOT_APPLICABLE` 或 `VERIFICATION_ERROR`。只有已核验的业务结果可确认主题。汇总分别统计语义核验、冲突、修订、参考查库与探针调用。`semantic_elapsed_ms` 统计解析、分析、比对和决策阶段，探针单独计时。
 
-网页的 `/api/chat` 最终响应可返回 `report_id`。向 `/api/reports/preview` POST 仅含 `session` 和 `report_id` 的 JSON 可读取 Markdown，向 `/api/reports/export` 另加 `format`（`markdown`、`csv` 或 `xlsx`）下载。快照仅在服务内存保留，最多 128 份，单份最多 20,000 个单元格且表格文本总量不超过 1,000,000 字节。会话被淘汰或服务重启后需重新分析。
+<details><summary>本机会话接口</summary>
+
+只接受本机回环服务允许的来源。请求体为 JSON，管理接口按服务端会话编号定位。
+
+| 方法与路径 | 用途 |
+| :--- | :--- |
+| `GET /api/conversations` | 按更新时间倒序分页，可传标题关键词 `q` 和起始偏移 `offset` |
+| `POST /api/conversations` | 新建会话，可传布尔值 `dual` |
+| `GET /api/conversations/{id}` | 读取会话模式、历史轮次与只读状态 |
+| `PATCH /api/conversations/{id}` | 修改 `title`，长度 1 至 80 个字符 |
+| `DELETE /api/conversations/{id}` | 删除会话及关联记录 |
+| `POST /api/conversations/{id}/reset` | 以空对象重置上下文 |
+| `POST /api/chat` | 使用原有会话问答，品类下钻可附加 `drill` 条件 |
+
+</details>
+
+网页的 `/api/chat` 最终响应可返回 `report_id`。向 `/api/reports/preview` POST 仅含 `session` 和 `report_id` 的 JSON 可读取 Markdown，向 `/api/reports/export` 另加 `format`（`markdown`、`csv` 或 `xlsx`）下载。内存最多缓存 128 份报告，单份最多 20,000 个单元格且表格文本总量不超过 1,000,000 字节。启用历史与报告保存时，内存淘汰或服务重启后可按需恢复报告。
 
 网页 `/api/chat` 的单次查询或 `tools[]` 可带 `visualization`，普通 JSON 与流式最终结果使用同一结构。每条系列的 `rows` 和 `column` 从零开始定位原表，`raw` 保存整数或分子分母对，`text` 保存同表显示值。六表经营分析的金额用分计算、按元显示，单品原始查询保留分。切换视图、图例和缩放只读取浏览器内已有结果，不增加模型调用或 SQL 执行次数。
 
@@ -828,6 +889,9 @@ python -X utf8 -m unittest tests.test_day08 -v
 
 # 图表原值、选图、空值、单值、双模型工具与本机 HTTP
 python -X utf8 -m unittest tests.test_day09 -v
+
+# 会话持久化、重启恢复、历史授权、异常与下钻
+python -X utf8 -m unittest tests.test_day11 -v
 
 # 报告快照、三种文件回读、跨会话隔离与下载
 python -X utf8 -m unittest tests.test_day10 -v

@@ -82,11 +82,31 @@ class VerificationConfig:
 
 
 @dataclass(frozen=True)
+class PersistenceConfig:
+    """仅供本机 Web 使用。路径相对项目目录，不接受 HTTP 路径参数。"""
+    enabled: bool = True
+    database: str = "data/conversations.db"
+    max_active_sessions: int = 32
+    history_page_size: int = 20
+    save_reports: bool = True
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool or type(self.save_reports) is not bool:
+            raise ValueError("历史开关必须是布尔值")
+        if not isinstance(self.database, str) or not self.database.strip():
+            raise ValueError("会话数据库路径无效")
+        for n in (self.max_active_sessions, self.history_page_size):
+            if type(n) is not int or not 1 <= n <= 500:
+                raise ValueError("历史分页与活跃会话上限为 1 至 500")
+
+
+@dataclass(frozen=True)
 class OnlineConfig:
     model: ModelConfig
     execution: ExecutionConfig
     verification: VerificationConfig
     request_timeout: float = 120.0
+    persistence: PersistenceConfig = PersistenceConfig()
 
     def __post_init__(self):
         _number(self.request_timeout, 0, float_info.max, "请求超时")
@@ -99,6 +119,7 @@ class OnlineConfig:
 
 _DEFAULT_PATH = Path(__file__).resolve().parents[3] / "configs" / "default.yaml"
 _SECTIONS = {
+    "persistence": set(PersistenceConfig.__dataclass_fields__),
     "model_service": {"provider", "model_version", "prompt_version", "timeout_seconds"},
     "execution": {"dialect", "read_only", "max_attempts", "timeout_seconds", "max_rows"},
     "verification": {"strategy", "risk_threshold", "probe_budget_ratio", "seed"},
@@ -187,4 +208,6 @@ def load_config(path=None, *, env=None, **overrides) -> OnlineConfig:
     verification = VerificationConfig(
         get("strategy", "F"), get("risk_threshold", .5), get("probe_budget_ratio", .3), get("seed", None),
     )
-    return OnlineConfig(model, execution, verification, get("request_timeout", 120.0))
+    return OnlineConfig(model, execution, verification, get("request_timeout", 120.0),
+                        PersistenceConfig(**{k: overrides.get(k, values.get(k, v.default))
+                                             for k, v in PersistenceConfig.__dataclass_fields__.items()}))

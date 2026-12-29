@@ -6,7 +6,9 @@
 <link rel="stylesheet" href="/style.css"><script defer src="/marked.umd.js"></script><link rel="stylesheet" href="/charts.css">
 <script defer src="/echarts.min.js"></script><script defer src="/charts.js"></script>
 <link rel="stylesheet" href="/reports.css"><script defer src="/reports.js"></script>
-<script defer src="/app.js"></script>
+<link rel="stylesheet" href="/history.css">
+<script defer src="/history.js"></script><script defer src="/progress.js"></script>
+<script defer src="/drilldown.js"></script><script defer src="/app.js"></script>
 </head>
 <body>
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg"><defs>
@@ -19,18 +21,20 @@
 <symbol id="order" viewBox="0 0 24 24"><path d="M4 7h16l1 14H3L4 7Zm5 2V5a3 3 0 0 1 6 0v4"/></symbol>
 <symbol id="trend" viewBox="0 0 24 24"><path d="m3 17 6-7 5 4 7-9m-7 0h7v7"/></symbol>
 </defs></svg>
+<button id="shade" aria-label="关闭历史" hidden></button>
 <aside>
 <div class="brand"><svg><use href="#logo"/></svg>DataPilot</div>
 <button id="new"><svg><use href="#plus"/></svg>新对话</button>
-<small>本页对话记录</small><nav></nav>
+<input type="search" id="history-search" placeholder="搜索历史对话" aria-label="搜索历史对话" maxlength="100" hidden>
+<small id="history-caption">本页对话记录</small><nav aria-label="历史对话"></nav>
 <section><strong><svg><use href="#db"/></svg>演示数据库</strong>
 <details><summary>订单　orders</summary>id · 订单编号<br>day · 下单日期<br>paid_cents · 实付金额（分）</details>
 <details><summary>退款　refunds</summary>order_id · 订单编号<br>cents · 退款金额（分）</details>
 </section>
 </aside>
 <main>
-<header><div class="modes"><button id="local" class="selected">本地查询</button><button id="dual">双模型对话</button></div><button id="mobile">＋ 新对话</button><span id="status">正在连接本地模型</span></header>
-<div id="notice" hidden></div>
+<header><div class="modes"><button id="local" class="selected">本地查询</button><button id="dual">双模型对话</button></div><button id="mobile" aria-label="打开历史">☰ 历史</button><button id="status" title="重新检测服务">正在连接本地模型</button></header>
+<div id="notice" hidden></div><div id="history-alert" role="status" hidden></div>
 <div id="scroll">
 <div id="welcome">
 <div class="hero">
@@ -62,4 +66,22 @@
 <footer><div id="follow" hidden></div><form><textarea maxlength="1000" rows="2" placeholder="输入数据问题，或继续追问…" aria-label="数据问题"></textarea>
 <div><span><svg><use href="#db"/></svg> SQLite · 只读</span><button aria-label="发送" id="send"><svg><use href="#up"/></svg></button></div></form>
 <div class="hint">Enter 发送　·　Shift + Enter 换行　·　金额默认以分为单位</div></footer>
-</main></body></html>
+</main>
+<dialog id="history-dialog" class="panel" aria-labelledby="history-label">
+<h2 id="history-label">管理对话</h2>
+<div id="history-actions">
+<button id="rename">重命名</button><button id="reset-topic">重置分析条件</button><button id="remove-history" class="danger">删除对话</button>
+</div>
+<div id="history-edit" hidden><input id="title-input" maxlength="80" aria-label="标题"><button id="save-title" class="primary">保存标题</button></div>
+<div id="history-delete" hidden><p>同时删除所有消息和关联报告。此操作无法撤销。</p><button id="confirm-delete" class="danger">确认删除</button></div>
+<button id="history-cancel">取消</button>
+</dialog>
+<dialog id="drill-dialog" class="panel" aria-labelledby="drill-title">
+<small>品类下钻　/　商品排行</small>
+<h2 id="drill-title"></h2><p id="drill-period"></p>
+<label>统计指标<select id="drill-metric"><option>净销售额</option><option>实付金额</option><option>退款金额</option><option>销量</option><option>订单数</option><option>购买人数</option></select></label>
+<label>地区范围<select id="drill-region"><option value="">全部地区</option><option>华东</option><option>华南</option><option>华北</option></select></label>
+<label>展示前几名<input id="drill-top" type="number" min="1" max="100" required value="5"></label>
+<div class="panel-foot"><button id="drill-cancel">取消</button><button class="primary" id="drill-submit">开始分析</button></div>
+</dialog>
+</body></html>

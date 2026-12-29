@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="868" viewBox="0 0 1080 868" role="img" aria-labelledby="title desc">
   <title id="title">DataPilot-Agent 整体架构与查询路径</title>
-  <desc id="desc">主模型经 SalesTool 委派查询，多月任务由 PlannerAgent 拆解，两月经营分析按品类和商品编号逐层核对。命令行经 SalesTool 进入 ChatSession。UserProxyAgent 将请求交给 SQLAnalystAgent，由 AgentTeam 编排澄清、生成和只读执行。显式选择内置分析时由受控模板组装查询。网页在表格基础上为已核验指标生成可选图表，两月查询由 VerifierAgent 核对后返回。</desc>
+  <desc id="desc">主模型经 SalesTool 委派查询，多月任务由 PlannerAgent 拆解，两月经营分析按品类和商品编号逐层核对。命令行经 SalesTool 进入 ChatSession。UserProxyAgent 将请求交给 SQLAnalystAgent，由 AgentTeam 编排澄清、生成和只读执行。显式选择内置分析时由受控模板组装查询。本机网页从独立会话库恢复历史，按授权和数据版本检查追问条件，在表格基础上为已核验指标生成可选图表，两月查询由 VerifierAgent 核对后返回。</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#46617f"/></marker>
     <marker id="retry" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#aa5619"/></marker>
@@ -111,5 +111,5 @@
     <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
     <text class="name" y="-4">RenderAction</text><text class="note" y="23">输出结果表格或空结果</text>
   </g>
-  <text x="540" y="836" class="note">结果沿调用路径返回。多月计划由 PlannerAgent 汇总，已核验结果可生成图表和导出报告。</text>
+  <text x="540" y="836" class="note">网页将消息、确认条件和报告保存到独立会话库，重启后按权限与数据版本恢复。</text>
 </svg>

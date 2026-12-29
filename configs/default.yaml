@@ -1,5 +1,12 @@
-# 仅用于在线入口。模型和模板随服务选择，避免覆盖 .env 的实际模型。
+# 在线与 Web 入口配置。模型和模板随服务选择，避免覆盖 .env 的实际模型。
 request_timeout: 120
+
+persistence:
+  enabled: true
+  database: data/conversations.db
+  max_active_sessions: 32
+  history_page_size: 20
+  save_reports: true
 model_service:
   timeout_seconds: 60
 

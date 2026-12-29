@@ -89,7 +89,7 @@ window.resultCharts = (() => {
     return config;
   }
 
-  function mount(grid, v) {
+  function mount(grid, v, drill) {
     if (!Array.isArray(v.charts) || !v.charts.length || !window.echarts) return;
     const state = saved.get(v) || {index:0,table:false,styles:{}};
     saved.set(v,state);
@@ -170,6 +170,11 @@ window.resultCharts = (() => {
         plot.setAttribute('aria-label',chart.title+'，单位'+unit+'，可切换表格查看明细');
         instance = echarts.init(plot);
         instance.setOption(option(v,chart,style,plot.clientWidth<490));
+        if (drill) instance.on('click', event => {
+          if (event.componentType !== 'series') return;
+          const row = series[event.seriesIndex]?.rows[event.dataIndex];
+          if (Number.isInteger(row)) drill(row);
+        });
       } catch { fallback(); }
     }
     v.charts.forEach((chart,i) => {

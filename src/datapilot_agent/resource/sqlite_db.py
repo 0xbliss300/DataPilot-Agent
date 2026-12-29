@@ -102,7 +102,7 @@ class SQLiteResource:
     def policy(self):
         return self._policy
 
-    def context_snapshot_id(self):
+    def context_snapshot_id(self, *, label=version_label):
         """标识数据版本。自动识别时无法读取快照文件则抛 RuntimeError。"""
         def stamp(path, *, wal=False):
             try:
@@ -133,7 +133,7 @@ class SQLiteResource:
             version = (stamp(self._path), stamp(wal, wal=True))
         else:
             version = self._data_version
-        return version_label("data", self.info.name, self.info.version, os.path.normcase(self._path), version)
+        return label("data", self.info.name, self.info.version, os.path.normcase(self._path), version)
 
     def _connect(self, timeout=None):
         limit = self.timeout_seconds if timeout is None else timeout

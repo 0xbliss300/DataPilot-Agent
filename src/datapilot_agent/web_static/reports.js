@@ -33,6 +33,7 @@ function renderReport(parent, data) {
         preview.replaceChildren();
         appendMarkdown(preview, marked.lexer(markdown, {gfm:true}));
         preview.hidden = false;
+        requestAnimationFrame(() => preview.scrollIntoView({block:'nearest'}));
         toggle.textContent = '收起报告';
         toggle.setAttribute('aria-expanded', 'true');
         status.textContent = '';

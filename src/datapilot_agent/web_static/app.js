@@ -56,8 +56,17 @@ function show(chat) {
   current = chat;
   mode();
   input.value = '';
+  input.disabled = !!chat.stale;
+  $('#send').disabled = !!chat.stale;
+  historyUI.notice(chat.stale?'数据版本已变化。历史结果仅供查看，请新建对话重新查询。':'');
+  if (chat.stale) el($('#history-alert'),'button','新建并重新查询').onclick=()=>{
+    const question=chat.turns[0]?.q;
+    fresh(chat.dual);
+    input.value=question||'';
+    input.focus();
+  };
   $('nav').replaceChildren();
-  for (const item of chats) {
+  if (!historyUI.draw()) for (const item of chats) {
     const b = el($('nav'), 'button', item.turns[0]?.q || '新对话', item === current ? 'active' : '');
     b.onclick = () => { if (!busy) show(item); };
   }
@@ -68,18 +77,20 @@ function show(chat) {
   log.replaceChildren();
   for (const turn of chat.turns) render(turn);
   scrollArea.scrollTop = scrollArea.scrollHeight;
-  input.focus();
+  if(!chat.stale && !chat.turns.length) input.focus();
 }
 
 function fresh(dual = current?.dual || false) {
   if (busy) return;
+  historyUI.drawer(false);
+  if (historyUI.enabled) chats.length = 0;
   if (chats[0]?.turns.length === 0) chats.shift();
   chats.unshift({turns: [], session: '', dual});
   show(chats[0]);
 }
 
-function timeline(events) {
-  const list = el(log, 'div', '', 'steps');
+function timeline(events, parent=log) {
+  const list = el(parent, 'div', '', 'steps');
   for (const step of events) {
     const line = el(list, 'div', '', step.name === 'Replanning' ? 'replan' :
       step.name === 'PlannerAgent' ? 'plan' : '');
@@ -204,9 +215,11 @@ function render({q, data, events}) {
   el(log, 'div', q, 'user');
   const bot = el(log, 'div', 'DataPilot', 'bot');
   bot.prepend($('.brand svg').cloneNode(true));
-  timeline(data?.events || events);
+  progress(data?.events || events, data);
   if (!data) return el(log, 'p', '处理中…');
   if (data.error) return el(log, 'div', data.error, 'warn');
+  if(data.reason==='CLARIFY' || data.reason==='MISSING_TOPIC') el(log,'strong','请补充分析条件','partial');
+  else if(data.reason==='TIMEOUT') el(log,'strong','执行超时，请缩小范围后重试。','partial');
   if (data.steps || data.tools) {
     const tools = data.steps || data.tools;
     for (const [i, tool] of tools.entries()) {
@@ -226,11 +239,11 @@ function render({q, data, events}) {
   } else renderTool(data);
   if (data.reply) renderReply(data.reply);
   if (data.report_id) renderReport(log, data);
-  el(log, 'div', '主模型 ' + data.main_calls + ' 次　·　SQL 模型 ' + data.calls + ' 次　·　查库 ' + data.executions + ' 次　·　' + data.elapsed + ' 秒', 'meta');
+  executionDetails(data);
 }
 
 function renderTool(data) {
-  const sqlHost = data.step && data.attempts.length ? el(log,'details','','step-sql') : log;
+  const sqlHost = data.attempts.length ? el(log,'details','','step-sql') : log;
   if (sqlHost !== log) el(sqlHost,'summary','查看 SQL · '+data.attempts.length+' 条');
   for (const [index, attempt] of data.attempts.entries()) {
     const card = el(sqlHost, 'div', '', 'sql');
@@ -246,40 +259,60 @@ function renderTool(data) {
     // 仅用文本节点展示模型内容和数据库字段。
     attempt.sql.split(/\b(SELECT|FROM|WHERE|WITH|AS|AND|OR|LEFT|JOIN|ON|GROUP BY|ORDER BY|LIMIT|SUM|COUNT|COALESCE|BETWEEN|IN|DISTINCT)\b/gi)
       .forEach((part, i) => el(pre, 'span', part, i % 2 ? 'kw' : ''));
-    if (attempt.error && attempt.error !== data.reply) el(log, 'div', attempt.error, 'warn');
+    if (attempt.error && attempt.error !== data.reply) el(sqlHost, 'div', attempt.error, 'warn');
   }
   if (data.table) {
     const {columns, rows} = data.table;
+    const drill = data.drill && !current.stale ? index => drilldown(data,index) : null;
+    if (drill && rows.length) el(log,'div','点击图表或表格中的品类，查看商品排行。','drill-hint');
     el(log, 'strong', '查询结果 · ' + rows.length + ' 行');
     const table = el(el(log, 'div', '', 'grid'), 'table');
     const head = el(el(table, 'thead'), 'tr');
     columns.forEach(name => el(head, 'th', name));
     const body = el(table, 'tbody');
-    for (const row of rows) {
+    for (const [index,row] of rows.entries()) {
       const tr = el(body, 'tr');
-      row.forEach(value => el(tr, 'td', value ?? 'NULL'));
+      row.forEach((value,col) => {
+        if (drill && col===1 && row[0]) el(el(tr,'td'),'button',value,'drill-link').onclick=()=>drill(index);
+        else el(tr, 'td', value ?? 'NULL');
+      });
     }
-    if (!rows.length) el(log, 'div', '没有匹配记录');
-    else if (data.visualization) window.resultCharts?.mount(table.parentElement, data.visualization);
+    if (!rows.length) el(log, 'div', '没有匹配记录，请尝试扩大时间或地区范围。');
+    else if (data.visualization) window.resultCharts?.mount(table.parentElement, data.visualization, drill);
   }
 }
 
-async function send(q) {
-  if (busy || !q.trim()) return;
-  if (q.trim() === '/reset') return fresh();
+async function send(q, drill) {
+  if (busy || current.stale || !q.trim()) return;
+  if (q.trim() === '/reset') {
+    if (!current.session || !historyUI.enabled) return fresh();
+    busy=true;
+    try {
+      const res=await fetch('/api/conversations/'+current.session+'/reset',{method:'POST',
+        headers:{'Content-Type':'application/json'},body:'{}'});
+      if (!res.ok) throw new Error();
+      input.value='';
+      current.reset=true;
+      $('#follow').hidden=true;
+      historyUI.notice('已重置条件，保留历史记录。');
+    } catch { historyUI.notice('未能重置条件，请检查本地服务。'); }
+    finally { busy=false; }
+    return;
+  }
   if (current.dual && !mainModel) {
     await check();
     if (!mainModel || busy) return;
   }
   busy = true;
   const turn = {q: q.trim(), events: []};
+  current.reset = false;
   current.turns.push(turn);
   show(current);
   input.disabled = true;
   document.querySelectorAll('#send,#new,#mobile,nav button').forEach(b => b.disabled = true);
   try {
     const res = await fetch('/api/chat', {method:'POST', headers:{'Content-Type':'application/json',Accept:'application/x-ndjson'},
-      body:JSON.stringify({question:turn.q, session:current.session, dual:current.dual})});
+      body:JSON.stringify({question:turn.q, session:current.session, dual:current.dual, drill})});
     if (!res.ok) { turn.data = await res.json(); return; }
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let tail = '';
@@ -294,13 +327,14 @@ async function send(q) {
           turn.events.push(packet.event);
           const pending = log.lastElementChild;
           pending.previousElementSibling.remove();
-          timeline(turn.events);
+          progress(turn.events);
           log.append(pending);
           scrollArea.scrollTop = scrollArea.scrollHeight;
         } else turn.data = packet.result;
       }
     }
     if (turn.data.session) current.session = turn.data.session;
+    if (turn.data.stale) current.stale=true;
   } catch {
     turn.data = {error:'网页服务连接失败，请检查本地服务。'};
   } finally {
@@ -308,6 +342,7 @@ async function send(q) {
     input.disabled = false;
     document.querySelectorAll('#send,#new,#mobile').forEach(b => b.disabled = false);
     show(current);
+    if(historyUI.enabled) await historyUI.refresh();
     check();
   }
 }
@@ -359,7 +394,7 @@ function samples() {
 function suggestions(chat) {
   const box = $('#follow'), last = chat.turns.at(-1);
   box.replaceChildren();
-  box.hidden = !last || busy;
+  box.hidden = !last || busy || !!chat.stale || !!chat.reset;
   if (box.hidden) return;
   const analysis = last.data?.steps || last.data?.tools?.some(t=>t.step);
   const prompts = last.data?.error ? [last.q] :
@@ -376,7 +411,8 @@ function suggestions(chat) {
   }
 }
 $('#more').onclick = () => { page = (page+1) % (offline ? analysisExamples.length : 2); samples(); };
-$('#new').onclick = $('#mobile').onclick = () => fresh();
+$('#new').onclick = () => fresh();
 $('#dual').onclick = () => { if (!current.dual) fresh(true); check(); };
 $('#local').onclick = () => { if (current.dual) fresh(false); };
 fresh();
+historyUI.init();
