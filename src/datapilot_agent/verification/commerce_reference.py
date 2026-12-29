@@ -1,11 +1,13 @@
 """只使用识别出的枚举、日期和授权表列生成同库参考查询。"""
-from .commerce_spec import LABELS, shift
+from dataclasses import replace
+
+from .commerce_spec import LABELS, REGIONS, shift
 from .metrics import COMMERCE_METRICS
 
 
 def bounds(state):
     start = state.target.start
-    return (shift(start,-1) if state.commerce_group=="trend" else start), state.target.end
+    return (shift(start,-1) if state.commerce_group=="trend" and state.comparison!="overview" else start), state.target.end
 
 
 def instruction(state):
@@ -34,6 +36,19 @@ def instruction(state):
                  avg="只计算 SUM(o.paid_cents) 和 COUNT(*)，不做除法。",
                  repeat="子查询按 user_id 分组，外层仅统计订单数至少为二的用户数。",
                  repeat_rate="内层按 user_id 汇总订单数 n，外层统计 n>=2 的人数和总人数。")
+    if state.region:
+        path += f"通过 orders.user_id 关联 users.id，限制地区 users.region='{state.region}'。"
+    if state.category_id:
+        path += f"限制 products.category_id={state.category_id}。"
+    if state.product_ids:
+        path += f"限制商品 products.id IN ({','.join(map(str,state.product_ids))})。"
+    if state.baseline and group in ("category","product"):
+        page = f"LIMIT {state.batch_size} OFFSET {state.batch_offset}。" if state.batch_size else ""
+        entity_rule = "只保留本期实体" if state.comparison=="select_current" else "两期实体取并集"
+        return (path + hints.get(state.metric,"") + f"按下单日分别汇总{meta.aliases[0]}，"
+                f"基期[{state.baseline.start},{state.baseline.end})，本期[{start},{end})。"
+                f"{meta.formula}。按{LABELS[group]}编号升序，输出编号、名称、基期值、本期值，"
+                f"金额为整数分。{entity_rule}，单期未售记零，整月无订单保留NULL。"+page)
     return (path + hints.get(state.metric,"") + f"按下单日 day >= '{start}' AND day < '{end}'，统计{LABELS[group]}{meta.aliases[0]}。"
             f"{meta.formula}。只输出{cols}。按维度列升序，返回全部组，不计算派生比率、排名或截断。")
 
@@ -43,6 +58,14 @@ def reference(state):
     g,m = state.commerce_group,state.metric
     start,end = bounds(state)
     where = f"o.day >= '{start}' AND o.day < '{end}'"
+    if state.region:
+        if state.region not in REGIONS:
+            raise ValueError("地区无效")
+        where += f" AND o.user_id IN (SELECT id FROM users WHERE region='{state.region}')"
+    if any(type(key) is not int or key < 1 for key in (*state.product_ids, state.category_id or 1)):
+        raise ValueError("实体编号无效")
+    if state.baseline and g in ("product","category"):
+        return _comparison(state)
     if g=="trend":
         return f"""WITH r AS (SELECT order_id,SUM(cents) v FROM refunds GROUP BY order_id)
         SELECT substr(o.day,1,7),SUM(o.paid_cents),SUM(COALESCE(r.v,0)),
@@ -58,8 +81,13 @@ def reference(state):
         if g=="region":
             return f"SELECT u.region,{expr} FROM orders o JOIN users u ON u.id=o.user_id WHERE {where} GROUP BY 1 ORDER BY 1"
         return f"SELECT {expr} FROM orders o WHERE {where}"
+    filters = ""
+    if state.category_id:
+        filters += f" AND p.category_id={state.category_id}"
+    if state.product_ids:
+        filters += " AND p.id IN ("+",".join(map(str,state.product_ids))+")"
     if m=="unsold":
-        return f"""SELECT p.id,p.name FROM products p WHERE NOT EXISTS (
+        return f"""SELECT p.id,p.name FROM products p WHERE 1=1 {filters} AND NOT EXISTS (
             SELECT 1 FROM order_items i JOIN orders o ON i.order_id=o.id
             WHERE i.product_id=p.id AND {where}) ORDER BY p.id"""
     dim = "p.id,p.name" if g=="product" else "c.id,c.name"
@@ -75,7 +103,34 @@ def reference(state):
     if "r.v" in expr:
         join += " LEFT JOIN (SELECT item_id,SUM(cents) v FROM refunds GROUP BY item_id) r ON r.item_id=i.id"
     return f"""SELECT {dim},{expr} FROM order_items i JOIN orders o ON i.order_id=o.id
-        JOIN products p ON p.id=i.product_id {join} WHERE {where} GROUP BY {key} ORDER BY {key}"""
+        JOIN products p ON p.id=i.product_id {join} WHERE {where} {filters} GROUP BY {key} ORDER BY {key}"""
+
+
+def _comparison(state):
+    """两期分别按明细聚合再对齐，避免退款或跨月连接放大金额。"""
+    def period(window):
+        return reference(replace(state, target=window, baseline=None))
+    def value(alias, window):
+        # 只有全库该月有订单时，实体未售才可以视作零。
+        return (f"CASE WHEN EXISTS (SELECT 1 FROM orders WHERE day>='{window.start}' AND day<'{window.end}') "
+                f"THEN COALESCE({alias}.v,0) END")
+    extra = ""
+    if state.product_ids:
+        extra = " UNION SELECT id,name FROM products WHERE id IN ("+",".join(map(str,state.product_ids))+")"
+        if state.category_id:
+            extra += f" AND category_id={state.category_id}"
+    entities = "SELECT k,n FROM b UNION SELECT k,n FROM t"+extra
+    if state.comparison=="select_current":
+        entities = "SELECT k,n FROM t"
+    page = ""
+    if state.batch_size:
+        if any(type(x) is not int or x < 0 for x in (state.batch_size,state.batch_offset)):
+            raise ValueError("批次参数无效")
+        page = f" LIMIT {state.batch_size} OFFSET {state.batch_offset}"
+    return f"""WITH b(k,n,v) AS ({period(state.baseline)}), t(k,n,v) AS ({period(state.target)}),
+        entities AS ({entities})
+        SELECT e.k,e.n,{value('b',state.baseline)},{value('t',state.target)}
+        FROM entities e LEFT JOIN b ON e.k=b.k LEFT JOIN t ON e.k=t.k ORDER BY e.k{page}"""
 
 
 class OfflineAnalysis:

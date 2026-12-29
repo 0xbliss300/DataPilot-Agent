@@ -207,13 +207,21 @@ function render({q, data, events}) {
   timeline(data?.events || events);
   if (!data) return el(log, 'p', '处理中…');
   if (data.error) return el(log, 'div', data.error, 'warn');
-  if (data.tools) {
-    for (const [i, tool] of data.tools.entries()) {
-      el(log, 'div', '查询 ' + (i+1) + ' · ' + tool.question, 'toolTitle');
+  if (data.steps || data.tools) {
+    const tools = data.steps || data.tools;
+    for (const [i, tool] of tools.entries()) {
+      const step = tool.step;
+      el(log, 'div', step ? tool.question : '查询 ' + (i+1) + ' · ' + tool.question, 'toolTitle');
+      if (step) {
+        const source = step.depends_on.length ? '依据步骤 '+step.depends_on.join('、') : '经营总览';
+        el(log,'div',source+' · '+step.expected+' · 已核对','step-scope');
+      }
       renderTool(tool);
       if (tool.reply && !data.reply?.includes(tool.reply)) renderReply(tool.reply);
     }
-    if (data.main_calls) el(log, 'strong', data.events.some(e => e.name === 'PlannerAgent') ? '计划执行结果' :
+    if (data.steps || tools.some(t=>t.step)) {
+      el(log, 'strong', data.reason === 'SUCCESS' ? '经营分析结论' : '部分结果 · 计划未完成');
+    } else if (data.main_calls) el(log, 'strong', data.events.some(e => e.name === 'PlannerAgent') ? '计划执行结果' :
       data.events.some(e => e.name === 'compare_months') ? '月度汇总' : 'MainAgent');
   } else renderTool(data);
   if (data.reply) renderReply(data.reply);
@@ -221,9 +229,11 @@ function render({q, data, events}) {
 }
 
 function renderTool(data) {
+  const sqlHost = data.step && data.attempts.length ? el(log,'details','','step-sql') : log;
+  if (sqlHost !== log) el(sqlHost,'summary','查看 SQL · '+data.attempts.length+' 条');
   for (const [index, attempt] of data.attempts.entries()) {
-    const card = el(log, 'div', '', 'sql');
-    const label = attempt.verification ? (data.source === 'fallback' ? '验证 SQL · 已兜底' : '验证 SQL') : '模型生成 SQL';
+    const card = el(sqlHost, 'div', '', 'sql');
+    const label = offline && data.visualization ? '内置分析 SQL' : attempt.verification ? (data.source === 'fallback' ? '验证 SQL · 已兜底' : '验证 SQL') : '模型生成 SQL';
     const bar = el(card, 'div', label + (index && !attempt.verification ? ' · 重试 ' + index : '') + (attempt.cached ? ' · 缓存' : ''), 'bar');
     const copy = el(bar, 'button', '复制 SQL');
     copy.onclick = async () => {
@@ -324,8 +334,9 @@ const questions = [
    ['月份对比','对比2024年1月和6月的订单数、实付、退款和净销售额。']]
 ];
 const analysisExamples = [
-  [['月度趋势','最近三个完整月走势如何'], ['商品排行','2025年商品销量前5名'], ['品类占比','全年各品类净额占比']],
-  [['用户复购','2025年期间复购率'], ['地区分析','各地区购买人数和客单价'], ['退款分析','哪个品类退款金额率最高']]
+  [['月度趋势','最近三个完整月走势如何'], ['连续下钻','上月各品类净销售额排行'], ['变化拆解','对比最近两个完整月，净销售额为什么下降？哪些品类影响最大？']],
+  [['用户复购','2025年期间复购率'], ['地区分析','各地区购买人数和客单价'], ['退款分析','哪个品类退款金额率最高']],
+  [['商品排行','2025年商品销量前5名'], ['品类占比','全年各品类净额占比'], ['区域排行','上月华东品类净销售额排行']]
 ];
 let page = 0;
 function samples() {
@@ -349,7 +360,13 @@ function suggestions(chat) {
   box.replaceChildren();
   box.hidden = !last || busy;
   if (box.hidden) return;
-  const prompts = last.data?.error ? [last.q] : offline ? analysisExamples[0].map(item => item[1]) :
+  const analysis = last.data?.steps || last.data?.tools?.some(t=>t.step);
+  const prompts = last.data?.error ? [last.q] :
+    analysis && last.data.reason==='SUCCESS' ? ['只看下降最多的品类，列出影响最大的三款商品','换成实付金额'] :
+    offline && last.data?.visualization?.dimension==='品类' ? ['第一名里面哪些商品贡献最大，列前三','只看华东'] :
+    offline && last.data?.visualization?.dimension==='商品' ? ['换成实付金额','和前一个月比呢',
+      /华东|华南|华北/.test(last.data.reply) ? '取消地区限制' : '只看华东'] :
+    offline ? analysisExamples[0].map(item => item[1]) :
     /2025年3月净销售额/.test(last.q) ? ['那4月呢？','改成退款金额','2025年4月比3月净销售额下降了百分之多少？'] :
     ['2025年3月净销售额是多少，单位分？','按月统计2024年上半年的订单数。'];
   for (const q of prompts.filter(q => q !== last.q || last.data?.error)) {
@@ -357,7 +374,7 @@ function suggestions(chat) {
     b.onclick = () => send(q);
   }
 }
-$('#more').onclick = () => { page = 1-page; samples(); };
+$('#more').onclick = () => { page = (page+1) % (offline ? analysisExamples.length : 2); samples(); };
 $('#new').onclick = $('#mobile').onclick = () => fresh();
 $('#dual').onclick = () => { if (!current.dual) fresh(true); check(); };
 $('#local').onclick = () => { if (current.dual) fresh(false); };

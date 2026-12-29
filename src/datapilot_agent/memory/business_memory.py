@@ -77,3 +77,12 @@ class BusinessMemory:
             self._sessions.clear()
         else:
             self._sessions.pop(conv_id, None)
+
+
+def with_ranking(state, table):
+    """只保留表格展示顺序下的真实编号与名称。空集、名单和非排名结果清除引用。"""
+    ranked = state.commerce_group in ("product", "category") and state.metric != "unsold"
+    refs = tuple((r[0], r[1]) for r in table.rows if type(r[0]) is int) if ranked else ()
+    if state.comparison=="select_current":
+        return replace(state,ranking=refs,product_ids=tuple(k for k,_ in refs),comparison="fixed")
+    return replace(state, ranking=refs)

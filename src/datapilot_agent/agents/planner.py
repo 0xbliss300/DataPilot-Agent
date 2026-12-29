@@ -25,12 +25,11 @@ from ..core.middleware import (
     ModelContractGuard,
 )
 
-FIELDS = {
-    "net": ("净销售额", "SUM(o.paid_cents-COALESCE(t.r,0))"),
-    "orders": ("订单数", "COUNT(*)"),
-    "refunds": ("退款金额", "SUM(COALESCE(t.r,0))"),
-    "paid": ("实付金额", "SUM(o.paid_cents)"),
-}
+from ..verification.metrics import METRICS
+
+# 沿用月度提示的别名，聚合表达式以指标注册表为准。
+FIELDS = {key: (title, METRICS[title].expression.replace("r.amount", "t.r"))
+          for key,title in dict(net="净销售额",orders="订单数",refunds="退款金额",paid="实付金额").items()}
 MAX_PLAN_QUERIES = 8
 
 
@@ -223,6 +222,21 @@ class PlannerAgent(Agent):
             reply = self.summary(values, months)
             self.context.budget.check(self.clock())
             return reply
+
+    def commerce_query(self, state, title):
+        """在现有工具守卫、执行缓存及截止时间内委派一项经营查询。"""
+        self._budget_guard.check_budget(self.context)
+        self._planned = state
+        try:
+            output = execute_sales_tool(self._executor, self.context, self._query_action,
+                                        title, stage="planner.query")
+        finally:
+            self._planned = None
+        if output.status != "success":
+            raise ContractViolationError(output.error_code or "RUNTIME_ERROR", output.message)
+        if not output.data.verified or not output.data.table:
+            raise ContractViolationError("INVALID_ROWS","该步骤没有可核验的结果。")
+        return output.data
 
     def query(self, key, months, alternate=False):
         self._budget_guard.check_budget(self.context)

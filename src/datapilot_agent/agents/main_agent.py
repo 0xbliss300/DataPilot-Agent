@@ -155,7 +155,8 @@ class SalesTool(Agent):
                                                state.evidence_verified))
         return SalesQueryResult(
             question=question,
-            reply=reply,
+            steps=state.steps if state else (),
+            reply=state.plan_summary if state and state.plan_summary else reply,
             attempts=tuple(attempts),
             verified=bool(state and state.evidence_verified),
             display_state=state.business_state if state else None,
@@ -285,6 +286,11 @@ class MainAgent(Agent):
             return self._stop_preflight(context, question, emit, pipeline, None, exc)
         if outcome.status in ("denied", "failed"):
             return self._stop_preflight(context, question, emit, pipeline, outcome, None)
+        if outcome.status == "success" and resolved and resolved.intent == "commerce_plan":
+            from .commerce_plan import run_business
+            state = run_business(self.session, context, question, resolved.state, emit, self.clock, self.client)
+            return dict(reply=state.plan_summary, tools=list(state.steps), reason=state.stop_reason,
+                        main_calls=state.main_calls, calls=state.llm_calls, executions=state.sql_executions)
         if outcome.status in ("need_clarification", "unsupported") or (
                 outcome.status == "success" and resolved and (
                     resolved.intent == "cancel" or (resolved.state and (resolved.state.is_followup or resolved.state.commerce_group))

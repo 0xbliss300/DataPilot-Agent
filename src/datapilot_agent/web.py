@@ -32,6 +32,11 @@ def _web_query(result):
     """在 HTTP 边界保留现有 JSON 表格、调用明细和统计字段。"""
     table = None if result.table is None else dict(columns=result.table.columns, rows=result.text_rows())
     extra = {}
+    if result.step_id:
+        extra["step"] = dict(id=result.step_id, depends_on=result.depends_on,
+                             expected=result.expected_output, status=result.reason)
+    if result.steps:
+        extra["steps"] = [_web_query(step) for step in result.steps]
     payload = build(result)
     if payload:
         extra["visualization"] = payload

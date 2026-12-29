@@ -40,9 +40,16 @@ def _trend(state, rows):
             points.extend((value, delta, (delta, base)))
             line.append(fmt(value) if value is not None else "缺数据")
             line.extend([fmt(delta), _rate(delta, base)] if delta is not None else ["缺数据", "缺数据"])
+        if state.comparison == "overview":
+            # 退款增加抵减净额，贡献与退款本身的增减方向相反。
+            refund = -points[4] if points[4] is not None else None
+            points.append(refund)
+            line.append(_decimal(refund) if refund is not None else "缺数据")
         result.append(tuple(line))
         raw.append(tuple(points))
         day = shift(day,1)
+    if state.comparison == "overview":
+        labels.append("退款变化对净额贡献（元）")
     return labels, result, raw
 
 
@@ -58,6 +65,16 @@ def present_analysis(state, data):
     meta = COMMERCE_METRICS[m]
     period = state.target
     note = f"统计期 {period.start} 至 {period.end-timedelta(days=1)}，按下单日归属。"
+    scope = [LABELS[g], meta.aliases[0]]
+    if state.category_id:
+        scope.append(f"品类 {state.category_name}（编号 {state.category_id}）")
+    if state.region:
+        scope.append(state.region)
+    if state.product_ids:
+        scope.append("固定商品编号 " + "、".join(map(str,state.product_ids)))
+    note += "范围 " + " · ".join(scope) + ("。" if state.category_id or state.region else " · 全店。")
+    if state.baseline and g in ("category","product"):
+        return comparison(state, data, note)
     keys = dict(product=["商品编号","商品"],category=["品类编号","品类"],
                 category_month=["月份","品类编号","品类"],region=["地区"],user=[],trend=[])
     labels = keys[g]
@@ -91,9 +108,10 @@ def present_analysis(state, data):
             labels.append(f"{meta.aliases[0]}（{meta.format}）")
         ranked = g in ("product","category") and m!="unsold"
         if ranked:
-            rows.sort(key=lambda r:(score(r) is None,-(score(r) or 0),r[0]))
+            direction = 1 if state.ordering=="asc" else -1
+            rows.sort(key=lambda r:(score(r) is None,direction*(score(r) or 0),r[0]))
             labels.append("名次")
-            note += f"按{meta.aliases[0]}降序，同值并列，按{LABELS[g]}编号升序展示。"
+            note += f"按{meta.aliases[0]}{'升序' if direction==1 else '降序'}，同值并列，按{LABELS[g]}编号升序展示。"
             if state.top:
                 rows = rows[:state.top]
                 note += f"最多显示 {state.top} 项。"
@@ -125,3 +143,38 @@ def present_analysis(state, data):
             output.append(tuple(line))
         rows = output
     return QueryResult(tuple(labels),tuple(rows),data.elapsed_ms), note, tuple(raw)
+
+
+def comparison(state, data, note):
+    """基期与本期按实体编号对齐。缺月保留空值，只有可加总的净额贡献展示其余合计。"""
+    label = LABELS[state.commerce_group]
+    unit = COMMERCE_METRICS[state.metric].format
+    rows = [(k,n,b,t,t-b if None not in (b,t) else None) for k,n,b,t in data.rows]
+    if state.product_ids:
+        positions = {k:i for i,k in enumerate(state.product_ids)}
+        rows.sort(key=lambda r:positions[r[0]])
+        note += "名单按本期选择，保持上轮展示顺序。"
+    elif state.comparison=="change" and state.ordering=="asc":
+        rows.sort(key=lambda r:(r[4] is None,r[4] or 0,r[0]))
+        note += "按变化额升序。"
+    else:
+        direction = 1 if state.ordering=="asc" else -1
+        rows.sort(key=lambda r:(r[3] is None,direction*(r[3] or 0),r[0]))
+        note += "名单按本期选择。"
+    if state.top and len(rows)>state.top:
+        rest = rows[state.top:]
+        rows = rows[:state.top]
+        if state.comparison=="change" and state.metric in ("paid","net","refund","quantity") and all(r[4] is not None for r in rest):
+            rows.append((None,"其余合计",*(sum(r[j] for r in rest) for j in (2,3,4))))
+    output, raw = [], []
+    for key,name,b,t,d in rows:
+        vals = tuple(("缺数据" if x is None else _decimal(x) if unit=="元" else x) for x in (b,t,d))
+        output.append((key,name,*vals,_rate(d,b) if b and b>0 else NA))
+        raw.append((b,t,d,(d,b if b and b>0 else None)))
+    note += f"基期 {state.baseline.month}，本期 {state.target.month}。"
+    if state.top:
+        note += f"前 {state.top} 项。"
+    if any(r[4] is None for r in rows):
+        note += "存在缺月，无法计算变化。"
+    columns = (label+"编号",label,f"基期（{unit}）",f"本期（{unit}）",f"变化（{unit}）","变化率")
+    return QueryResult(columns,tuple(output),data.elapsed_ms), note, tuple(raw)

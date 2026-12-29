@@ -271,6 +271,20 @@ class ChatSession:
             raise ValueError("上下文与会话配置不一致")
         context.budget.require_within(self.request_timeout, now=clock(), deadline=deadline)
         validate_request_schema(request, resources.schema, context.prompt_version)
+        if resources.schema.is_commerce and context.parent_request_id is None:
+            from .verification.commerce_spec import goal
+            from .resource.schema import SchemaResource
+            from .core.sql_precheck import is_denied_question
+            from .agents.commerce_plan import run_business, render_steps
+            text = "".join(request.question.split())
+            try:
+                target = goal(text,context)
+            except ValueError:
+                target = None  # 交给普通澄清入口提示无效范围
+            if (target and not is_denied_question(text)
+                    and resources.schema.allowed_columns() == SchemaResource(dataset="commerce").columns):
+                state = run_business(self, context, request.question, target, emit, clock)
+                return render_steps(state)
         action = SQLAction(resources.resource, self.memory, observer,
                            None if turn_cache is self.memory.results else turn_cache)
         scoped_execution = self.memory.scoped_execution(context, action.execution)

@@ -275,3 +275,11 @@ def resolve_business(text, payload, permission_version):
     if not compatible or (state.comparison and not state.unit):
         missing.append("unit")
     return state, tuple(missing)
+
+
+def merge_commerce(previous, changes, turn, version):
+    """按用户操作替换指定字段，保留其他条件的来源，引用只在新查询完成时重建。"""
+    draft = Draft(previous, turn)
+    for key, value in changes.items():
+        draft.set(key, value)
+    return replace(draft.finish(version), ranking=())

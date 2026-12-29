@@ -29,3 +29,6 @@
 .viz-summary div{display:grid;flex:1;background:#f2f8f6;padding:9px 12px;border-radius:10px;color:#506b67;font-size:12px;font-variant-numeric:tabular-nums}
 .viz-summary b{font-size:18px;color:#19443e}
 @media(max-width:600px){.viz-summary{gap:4px}.viz-summary div{font-size:10px;padding:6px}.viz-summary b{font-size:13px}}
+.step-scope,.step-sql summary{font-size:13px;color:#506b67}
+.step-sql{margin:5px 0 12px;padding:3px 12px;border-radius:10px;background:#eff6f4}
+.step-sql summary{color:var(--green);font-weight:500}

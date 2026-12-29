@@ -78,6 +78,10 @@ class SalesQueryResult:
     display_values: tuple = ()
     dataset: str = ""
     verified_product: bool = False
+    steps: tuple["SalesQueryResult", ...] = ()
+    step_id: int = 0
+    depends_on: tuple[int, ...] = ()
+    expected_output: str = ""
 
     def __post_init__(self):
         if type(self.reason) is not str or self.reason not in STOP_REASONS | {"FAILED"}:

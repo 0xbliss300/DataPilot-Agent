@@ -49,8 +49,15 @@ class ClarifyAction:
         if "order_items" in columns:
             from ..verification.commerce_spec import resolve
             from ..verification.commerce_reference import instruction
+            from ..verification.commerce_spec import goal
             try:
-                analysis = resolve(text, payload, context.permission_version)
+                target = goal(text,context)
+                if target:
+                    if columns != SchemaResource(dataset="commerce").columns:
+                        return ActionOutput.denied("当前授权不足以核对该分析。")
+                    return ActionOutput.success(ClarifyResult(intent="commerce_plan",state=target,
+                                                              resolved_question=text))
+                analysis = resolve(text, payload, context.permission_version, context.snapshot_id)
             except ValueError:
                 return ActionOutput.need_clarification("请提供有效的时间范围和排名数量。",
                                                        data=ClarifyResult(missing_fields=("target",)))
@@ -59,6 +66,8 @@ class ClarifyAction:
                 # 参考模板只在完整授权下启用，限制角色不能借提示或反馈获得隐藏列。
                 if columns != SchemaResource(dataset="commerce").columns:
                     return ActionOutput.denied("当前授权不足以核对该分析。")
+                if missing and state.metric:
+                    return ActionOutput.need_clarification(missing, data=ClarifyResult(missing_fields=("scope",)))
                 if missing:
                     return ActionOutput.need_clarification(missing, data=ClarifyResult(
                         missing_fields=("metric",),pending=PendingClarification(state,("metric",))))

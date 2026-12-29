@@ -268,6 +268,16 @@ class AgentTeam:
             if (scope is not None and scope.memory is self.agent.memory and scope.context is ctx
                     and scope.question == request.question):
                 outcome, scope.output = scope.output, None
+            if self.planned and self.planned.commerce_group:
+                # 仅接收绑定到当前父请求、当前授权和快照的内部结构化步骤。
+                from ..resource.schema import SchemaResource
+                from ..verification.commerce_reference import instruction
+                if (columns != SchemaResource(dataset="commerce").columns
+                        or self.planned.snapshot_id != ctx.snapshot_id
+                        or self.planned.permission_version != ctx.permission_version):
+                    raise QueryDenied("规划步骤的授权或快照已变化。")
+                outcome = ActionOutput.success(ClarifyResult(
+                    state=self.planned, resolved_question=instruction(self.planned)))
             if outcome is None:
                 outcome = ClarifierAgent.resolve(
                     self._run_action, self.actions.clarify, self.agent.memory.business, ctx.conv_id, request.question,
@@ -299,7 +309,7 @@ class AgentTeam:
                               and (not self.semantic_validation or self.state.evidence_verified))
             # 旧主题只保存用户原文模板，不将未核验的数值当成结构化业务条件。
             memory.confirm_result(
-                ctx, plan.state, status=self.state.stop_reason,
+                ctx, self.state.business_state, status=self.state.stop_reason,
                 verified=self.state.evidence_verified or preserve_topic,
                 check_budget=self._check_budget, span=partial(self.span, "memory.commit", turn=turn),
                 fallback_question=plan.resolved_question if preserve_topic else "",
@@ -568,6 +578,8 @@ class AgentTeam:
 
     def _analysis_reply(self, state, data, *, offline=False):
         self.state.display_result, note, self.state.display_values = present_analysis(state, data)
+        from ..memory.business_memory import with_ranking
+        self.state.business_state = with_ranking(state, self.state.display_result)
         if offline:
             note = "内置分析，未调用模型。" + note
         return AgentMessage("analyst", self._render(RenderInput(self.state.display_result, summary=note)))
@@ -584,7 +596,7 @@ class AgentTeam:
             analysis = None
         if schema.is_commerce:
             # 全店去重只需 orders.user_id，按地区统计才需要 users。
-            scope = "订单统计" if analysis and analysis.commerce_group == "user" else request.question
+            scope = "订单统计" if analysis and analysis.commerce_group == "user" and not analysis.region else request.question
             view = self.candidate_schema = schema.for_question(scope)
             request = replace(request, schema=view.tables(), rules=view.prompt_rules(self.context.prompt_version))
         if analysis:

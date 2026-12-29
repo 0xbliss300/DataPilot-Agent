@@ -44,6 +44,9 @@ def _charts(state, table, values):
 
     labels = [str(row[width-1]) if width else "全店" for row in rows]
     if group == "trend":
+        if state.comparison=="overview":
+            yield _chart("净额贡献", "bar", "元", [labels[-1]],
+                         [series("实付变化贡献",1,[len(rows)-1]),series("退款变化贡献",12,[len(rows)-1])])
         names = ["实付", "退款", "净额", "订单数"]
         for title, style, unit, offset, fields in (
                 ("金额趋势", "line", "元", 0, range(3)), ("订单趋势", "line", "笔", 0, [3]),
@@ -58,6 +61,13 @@ def _charts(state, table, values):
         if len(set(labels)) < len(labels):
             labels = [f"{row[1]} · #{row[0]}" for row in rows]
     meta = COMMERCE_METRICS[metric]
+    if state.baseline and group in ("category","product"):
+        unit, name = meta.format, meta.aliases[0]
+        yield _chart(name+"变化","horizontal",unit,labels,[series("变化额",2)])
+        yield _chart("两期对比","bar",unit,labels,
+                     [series(state.baseline.month,0),series(state.target.month,1)])
+        yield _chart("变化率","horizontal","%",labels,[series("变化率",3)])
+        return
     style = kind(state, values)
     if metric == "combined":
         yield _chart("购买人数", style, "人", labels, [series("购买人数", 0)])
@@ -136,9 +146,12 @@ def _commerce(state, table, values):
     charts = [chart for chart in _charts(state, table, values) if valid(chart, table)]
     if charts:
         return dict(dataset=meta.version, metric=state.metric, dimension=LABELS[state.commerce_group],
-                    start=state.target.start.isoformat(),
+                    start=(state.baseline or state.target).start.isoformat(),
                     end=(state.target.end-timedelta(days=1)).isoformat(),
-                    basis=meta.time_basis, formula=meta.formula, charts=charts,
+                    basis=meta.time_basis, charts=charts,
+                    formula=meta.formula + ("。退款变化贡献等于基期退款减本期退款" if state.comparison=="overview"
+                                            else "。变化额为本期减基期，变化率以正基期为分母"
+                                           if state.baseline and state.comparison!="overview" else ""),
                     components={
                         "share": ["净额（分）", "整体净额（分）"],
                         "amount_rate": ["退款（分）", "实付（分）"],

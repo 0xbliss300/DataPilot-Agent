@@ -29,6 +29,9 @@ class RunState:
     display_result: "QueryResult | None" = None
     display_values: tuple = ()
     verified_product: bool = False
+    steps: tuple = ()
+    plan_summary: str = ""
+    main_calls: int = 0
     evidence_verified: bool = False
     semantic_spec: SemanticSpec | None = None
     analysis: "Analysis | None" = None

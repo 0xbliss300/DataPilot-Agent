@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="868" viewBox="0 0 1080 868" role="img" aria-labelledby="title desc">
   <title id="title">DataPilot-Agent 整体架构与查询路径</title>
-  <desc id="desc">主模型经 SalesTool 委派查询，多月任务先由 PlannerAgent 拆解。命令行直接进入 ChatSession。UserProxyAgent 将请求交给 SQLAnalystAgent，由 AgentTeam 编排澄清、生成和只读执行。显式选择内置分析时由受控模板组装查询。网页在表格基础上为已核验指标生成可选图表，两月查询由 VerifierAgent 核对后返回。</desc>
+  <desc id="desc">主模型经 SalesTool 委派查询，多月任务由 PlannerAgent 拆解，两月经营分析按品类和商品编号逐层核对。命令行直接进入 ChatSession。UserProxyAgent 将请求交给 SQLAnalystAgent，由 AgentTeam 编排澄清、生成和只读执行。显式选择内置分析时由受控模板组装查询。网页在表格基础上为已核验指标生成可选图表，两月查询由 VerifierAgent 核对后返回。</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#46617f"/></marker>
     <marker id="retry" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#aa5619"/></marker>
@@ -65,7 +65,7 @@
   </g>
   <g transform="translate(905 117)">
     <rect x="-127" y="-41" width="254" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">PlannerAgent</text><text class="note" y="23">拆分指标，核对并汇总</text>
+    <text class="name" y="-4">PlannerAgent</text><text class="note" y="23">拆分指标，逐层下钻与对账</text>
   </g>
   <g transform="translate(168 265)">
     <rect x="-123" y="-41" width="246" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>

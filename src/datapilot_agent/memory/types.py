@@ -47,6 +47,17 @@ class BusinessState:
     baseline_month: int | None = None
     commerce_group: str = ""
     top: int = 0
+    # 仅保存最近一次已展示的实体，不缓存整张结果或旧 SQL。
+    ranking: tuple[tuple[int, str], ...] = ()
+    category_id: int | None = None
+    category_name: str = ""
+    product_ids: tuple[int, ...] = ()
+    region: str = ""
+    ordering: str = "desc"
+    snapshot_id: str = ""
+    # 分批只用于规划子请求。零表示请求全量。
+    batch_size: int = 0
+    batch_offset: int = 0
 
     def __post_init__(self):
         object.__setattr__(self, "dimensions", tuple(self.dimensions))
