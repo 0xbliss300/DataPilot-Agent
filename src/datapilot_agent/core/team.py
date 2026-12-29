@@ -32,7 +32,7 @@ from ..memory.types import BusinessState
 from ..resource.base import QueryDenied, validate_request_schema
 from ..verification.product import product_reference
 from ..verification.commerce_reference import OfflineAnalysis, reference as commerce_sql
-from ..action.commerce_render import present
+from ..action.commerce_render import present_analysis
 from ..verification.policy import Policy
 from ..verification.sales import UNVERIFIED, verify_period
 
@@ -567,7 +567,7 @@ class AgentTeam:
         return review, warnings, ""
 
     def _analysis_reply(self, state, data, *, offline=False):
-        self.state.display_result, note = present(state, data)
+        self.state.display_result, note, self.state.display_values = present_analysis(state, data)
         if offline:
             note = "内置分析，未调用模型。" + note
         return AgentMessage("analyst", self._render(RenderInput(self.state.display_result, summary=note)))
@@ -669,6 +669,7 @@ class AgentTeam:
                     if review.approved and schema.is_commerce and not product_sql and not state.evidence_verified:
                         warnings = (UNVERIFIED,)
                     if review.approved and product_sql:
+                        state.verified_product = state.evidence_verified
                         value = output.data.rows[0][0]
                         summary = "" if value is None else f"净销售额为 {value // 100}.{value % 100:02d} 元。"
                         content = self._render(RenderInput(output.data, metric="净销售额",

@@ -74,6 +74,10 @@ class SalesQueryResult:
     cache_hits: int = 0
     elapsed: float = 0
     verified: bool = False
+    display_state: BusinessState | None = None
+    display_values: tuple = ()
+    dataset: str = ""
+    verified_product: bool = False
 
     def __post_init__(self):
         if type(self.reason) is not str or self.reason not in STOP_REASONS | {"FAILED"}:

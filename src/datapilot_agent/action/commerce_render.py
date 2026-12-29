@@ -15,7 +15,7 @@ def _decimal(n, d=100):
 
 
 def _rate(n,d):
-    return _decimal(n*100,d)+"%" if d else NA
+    return _decimal(n*100,d)+"%" if d and n is not None else NA
 
 
 def _trend(state, rows):
@@ -24,28 +24,36 @@ def _trend(state, rows):
     labels = ["月份"]
     for key in keys:
         labels += [key,key+"变化额",key+"环比"]
-    result = []
+    result, raw = [], []
     day = state.target.start
     while day<state.target.end:
         month = day.isoformat()[:7]
         current = values.get(month)
         previous = values.get(shift(day,-1).isoformat()[:7])
         line = [month]
+        points = []
         for i in range(4):
             fmt = _decimal if i<3 else str
-            line.append(fmt(current[i]) if current else "缺数据")
-            if current and previous:
-                delta = current[i]-previous[i]
-                line.extend([fmt(delta),_rate(delta,previous[i])])
-            else:
-                line.extend(["缺数据","缺数据"])
+            value = current[i] if current else None
+            base = previous[i] if previous else None
+            delta = value - base if value is not None and base is not None else None
+            points.extend((value, delta, (delta, base)))
+            line.append(fmt(value) if value is not None else "缺数据")
+            line.extend([fmt(delta), _rate(delta, base)] if delta is not None else ["缺数据", "缺数据"])
         result.append(tuple(line))
+        raw.append(tuple(points))
         day = shift(day,1)
-    return labels,result
+    return labels, result, raw
 
 
 def present(state, data):
     """返回可直接用于网页与命令行的表格和统计范围说明。"""
+    table, note, _ = present_analysis(state, data)
+    return table, note
+
+
+def present_analysis(state, data):
+    """同时返回逐行对齐的指标原值。金额以分计，派生比率保留分子和分母。"""
     g,m = state.commerce_group,state.metric
     meta = COMMERCE_METRICS[m]
     period = state.target
@@ -56,14 +64,16 @@ def present(state, data):
     width = len(labels)
     rows = list(data.rows)
     if g=="trend":
-        labels,rows = _trend(state,rows)
+        labels,rows,raw = _trend(state,rows)
         note += "环比基期为前一自然月。"
     else:
-        numerator = sum(row[-1] for row in rows) if m=="share" else 0
+        total = None
+        if m == "share" and all(row[-1] is not None for row in rows):
+            total = sum(row[-1] for row in rows)
         ratio = m in ("order_rate","amount_rate","repeat_rate")
         def score(row):
             if ratio:
-                return Fraction(row[-2],row[-1]) if row[-1] else None
+                return Fraction(row[-2],row[-1]) if row[-1] and row[-2] is not None else None
             return row[-1]
 
         if m in ("repeat","repeat_rate"):
@@ -87,12 +97,19 @@ def present(state, data):
             if state.top:
                 rows = rows[:state.top]
                 note += f"最多显示 {state.top} 项。"
-        output = []
+        output, raw = [], []
         last,rank = None,0
         for index,row in enumerate(rows,1):
             line = list(row[:width])
+            # 先排序和截取，再记录图表行。占比的分母始终覆盖截取前的所有分组。
+            points = row[width:]
+            if m == "share":
+                points = (row[-1], total, (row[-1], total))
+            elif ratio or m in ("avg", "combined"):
+                points = (*points, tuple(row[-2:]))
+            raw.append(tuple(points))
             if m=="share":
-                line += [_decimal(row[-1]),_decimal(numerator),_rate(row[-1],numerator)]
+                line += [_decimal(row[-1]),_decimal(total),_rate(row[-1],total)]
             elif ratio:
                 line += (list(map(_decimal,row[-2:])) if m=="amount_rate" else list(row[-2:]))
                 line.append(_rate(*row[-2:]))
@@ -107,4 +124,4 @@ def present(state, data):
                 line.append(rank if value is not None else NA)
             output.append(tuple(line))
         rows = output
-    return QueryResult(tuple(labels),tuple(rows),data.elapsed_ms),note
+    return QueryResult(tuple(labels),tuple(rows),data.elapsed_ms), note, tuple(raw)

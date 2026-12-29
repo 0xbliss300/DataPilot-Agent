@@ -45,6 +45,7 @@
 
 ## 核心功能
 
+- **交互图表**　网页可在图表与原表之间切换。按月看趋势和变化，按商品看排行，按品类看完整净额占比。单值显示指标卡，金额与笔数分图显示。
 - **经营分析与评测**　支持商品排行、品类净额与退款率、购买人数与复购、月度趋势与环比。可选择内置查询或模型生成，独立评测分别报告每条路径的实际结果。
 - **数据集切换与单品核对**　默认使用两表库 `demo`。启动时选择 `commerce` 可查询六表合成数据，按商品明细扣除分次退款。全期单品净销售额使用独立参考查询核对。
 - **SQL 方言与字段诊断**　本机 SQL 模型生成的候选先在无业务数据的 SQLite 内存库中编译。遇到不兼容函数、字段归属错误或别名歧义时，Agent 在当前预算内请求模型修订。权限拒绝立即停止。
@@ -62,7 +63,7 @@
 
 六表分析先解析统计窗口、维度、指标和排名要求。明确的经营问题在双模型模式下也直接交给 SQL 专家。模型生成的原始结果经同库参考查询核对后，再计算百分比、名次和环比。显式开启内置分析时，程序直接执行受控模板，复用同一只读执行器和渲染逻辑，未识别的问题会提示能力范围。
 
-销售查询动作返回 `SalesQueryResult`，主模型和规划器收集执行记录。Web 在 HTTP 输出时把结果转换成原有的 JSON 表格。拒绝和超时仍保留执行明细。
+销售查询动作返回 `SalesQueryResult`，主模型和规划器收集执行记录。Web 保留原有的 JSON 表格，按业务口径为可视化结果附加原值、单位和维度。图表与表格共用同一次排序、排名和月份对齐，图表配置由程序生成。拒绝和超时仍保留执行明细。
 
 ### 1. 整体架构与调用流程
 
@@ -248,8 +249,21 @@ DataPilot-Agent/
 │   ├── tracer/                     # 脱敏 Tracer、JSONL 导出器、链路汇总与离线日志读取/统计引擎
 │   ├── llm/                        # Mock、本机 vLLM/RL 服务、OpenAI、Anthropic 客户端与接口契约
 │   │   └── sql_prompt.py          # 本机 SQL 提示模板与修订上下文
+│   ├── visualization/              # 网页图表协议与选图规则
+│   │   ├── __init__.py             # 图表构建入口
+│   │   ├── builder.py              # 绑定来源行列、指标、单位与时间
+│   │   ├── selector.py             # 按粒度和份额完整性选择图形
+│   │   ├── types.py                # 图表与数据系列类型
+│   │   └── validator.py            # 检查原值精度与对应行
 │   ├── web.py                      # 本机 HTTP 对话服务与内存会话管理
 │   ├── web_static/                 # 网页对话前端界面、样式与实时步骤流展示
+│   │   ├── index.html              # 聊天页面与本地资源入口
+│   │   ├── app.js                  # 问答、会话与表格
+│   │   ├── style.css               # 页面与 Markdown 样式
+│   │   ├── marked.umd.js           # 本地 Markdown 解析
+│   │   ├── charts.js               # 图表切换、提示框与实例回收
+│   │   ├── charts.css              # 图表、指标卡及小屏布局
+│   │   └── echarts.min.js          # 本地 Apache ECharts，许可与声明随附
 │   └── qa.py                       # ChatSession 统一会话与单题调用入口
 ├── scripts/                        # 命令行与服务入口脚本
 │   ├── demo.py                     # 零密钥 CPU 离线演示入口
@@ -275,6 +289,8 @@ DataPilot-Agent/
 | **适用入口** | `scripts/demo.py`、`scripts/trace.py` | `scripts/chat.py`、`scripts/web_chat.py`（本地查询模式） | `scripts/chat.py`、`scripts/web_chat.py`（双模型对话模式） |
 
 离线分析使用 `--dataset commerce --offline-analysis`，无需配置模型和密钥。只开放本地查询，不能在同一进程中切换到双模型。移除 `--offline-analysis` 后使用原有模型服务，模型失败不会自动切换到内置查询。
+
+图表随网页本地加载 Apache ECharts 6.0.0，许可与声明见 `web_static/echarts-LICENSE.txt`、`echarts-LICENSE-d3.txt` 和 `echarts-NOTICE.txt`。浏览器需支持 Canvas，运行时无需 CDN、Node.js 或新增 Python 依赖。
 
 初始化、CLI 和 Web 共用 `--dataset demo`（默认）或 `--dataset commerce`。Web 启动后固定使用所选数据集，切换时重启服务并新建对话。SDK 使用 `SQLiteResource("data/commerce.db", dataset="commerce")` 打开已生成的扩展库。生成数据不需要模型服务。
 
@@ -461,6 +477,16 @@ exit
 ```bash
 python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis
 ```
+
+打开 `http://127.0.0.1:7860`，在内置分析模式点击“月度趋势”。使用完整演示库时，2025 年 12 月净额为 42,869.56 元，环比下降 10.95%。点击“金额变化”查看带正负号的柱状图，切换“表格”核对原值。点击“换一组”可查看复购率与地区分析。
+
+| 示例问题 | 展示方式 | 完整演示库核对值 |
+| :--- | :--- | :---: |
+| 2025年商品销量前5名 | 横向条形图 | 商品 F 为 427 件 |
+| 全年各品类净额占比 | 环形图 | 整体净额 547,307.96 元 |
+| 2025年期间复购率 | 指标卡 | 492 / 499，98.60% |
+
+图例可切换趋势系列，较长序列可拖动缩放条。点击“放大”查看明细，按 `Esc` 收起。提示框显示时间、单位、完整名称及指标口径。零值保留，缺月和空值断开，分母为零时显示不可计算。仅当品类互斥、份额完整、各项非负且总额为正时显示环形图。截取前几名或统计去重人数时不会绘制环形图。空集、无销量名单、未经核验的结果或图表加载失败时保留表格。
 
 若使用模型生成，先关闭同端口的离线服务。启动本机 SQL 推理服务并完成 `.env` 配置（`LLM_PROVIDER=local`；如需双模型模式另填 `OPENAI_*` 配置）后，启动本机网页服务：
 
@@ -667,6 +693,8 @@ SQL 通过授权预检后，程序分析外连接、重复计数、金额去重�
 
 v3 的 `semantic.decision` 记录 `VERIFIED`、`MISMATCH`、`UNVERIFIED`、`NOT_APPLICABLE` 或 `VERIFICATION_ERROR`。只有已核验的业务结果可确认主题。汇总分别统计语义核验、冲突、修订、参考查库与探针调用。`semantic_elapsed_ms` 统计解析、分析、比对和决策阶段，探针单独计时。
 
+网页 `/api/chat` 的单次查询或 `tools[]` 可带 `visualization`，普通 JSON 与流式最终结果使用同一结构。每条系列的 `rows` 和 `column` 从零开始定位原表，`raw` 保存整数或分子分母对，`text` 保存同表显示值。六表经营分析的金额用分计算、按元显示，单品原始查询保留分。切换视图、图例和缩放只读取浏览器内已有结果，不增加模型调用或 SQL 执行次数。
+
 演示、命令行与网页入口分别将脱敏追踪写入 `reports/demo-trace.jsonl`、`reports/chat-trace.jsonl` 与 `reports/web-trace.jsonl`（并在同目录生成 `*-summary.jsonl`）。使用 [`scripts/trace.py`](scripts/trace.py) 可完全离线地排查任意请求（默认合并三个日志并输出 JSON，加 `--format text` 切换终端表格与调用树）：
 
 ```bash
@@ -735,6 +763,9 @@ python -X utf8 -m datapilot_agent.evaluation --suite commerce --provider templat
 python -X utf8 -m datapilot_agent.evaluation --suite commerce --provider local
 # --category 可选 product、category、user、trend、multi、control
 python -X utf8 -m unittest tests.test_day07 -v
+
+# 图表原值、选图、空值、单值、双模型工具与本机 HTTP
+python -X utf8 -m unittest tests.test_day09 -v
 
 # 七类业务场景、CLI 与 Web 入口、六表对账、权限和单品核验
 python -X utf8 -m unittest tests.test_end_to_end tests.test_commerce -v

@@ -27,6 +27,8 @@ class RunState:
     stop_reason: str = ""
     monthly_source: str = ""
     display_result: "QueryResult | None" = None
+    display_values: tuple = ()
+    verified_product: bool = False
     evidence_verified: bool = False
     semantic_spec: SemanticSpec | None = None
     analysis: "Analysis | None" = None

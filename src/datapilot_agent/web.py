@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 
 from .qa import ChatSession
+from .visualization import build
 from .core.budget import TimeBudget
 from .core.middleware import request_span
 from .tracer.tracer import Tracer
@@ -21,13 +22,20 @@ from .resource.sqlite_db import SQLiteResource
 STATIC = Path(__file__).with_name("web_static")
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/marked.umd.js": ("marked.umd.js", "text/javascript"),
+          "/charts.css": ("charts.css", "text/css"),
+          "/charts.js": ("charts.js", "text/javascript"),
+          "/echarts.min.js": ("echarts.min.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
 def _web_query(result):
     """在 HTTP 边界保留现有 JSON 表格、调用明细和统计字段。"""
     table = None if result.table is None else dict(columns=result.table.columns, rows=result.text_rows())
-    return dict(question=result.question, reply=result.reply, reason=result.reason, table=table,
+    extra = {}
+    payload = build(result)
+    if payload:
+        extra["visualization"] = payload
+    return dict(**extra, question=result.question, reply=result.reply, reason=result.reason, table=table,
                 attempts=list(result.attempts), source=result.source, calls=result.calls,
                 executions=result.executions, probe_calls=result.probe_calls, cache_hits=result.cache_hits,
                 elapsed=result.elapsed)
@@ -168,6 +176,8 @@ def make_server(client, db, port=7860, main_factory=None, *, trace_path=None, co
                 name, mime = ASSETS[self.path]
                 return self.send((STATIC / name).read_bytes(), mime=mime)
             if self.path == "/api/status":
+                if client.provider == "templates":
+                    return self.send(dict(model=client.model, online=True, main=None, offline=True))
                 try:
                     with httpx.Client(timeout=3, trust_env=False) as http:
                         data = http.get(client.base + "/models").raise_for_status().json()

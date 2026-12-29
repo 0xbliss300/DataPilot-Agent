@@ -1,6 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const input = $('textarea'), log = $('#log'), scrollArea = $('#scroll');
 const chats = [];
+let offline = false;
 let current, busy = false, mainModel = '';
 function mode() {
   const dual = current.dual;
@@ -9,6 +10,7 @@ function mode() {
   $('h1').textContent = dual ? '想分析哪段经营数据？' : '今天想查什么数据？';
   $('#welcome p').textContent = dual ? '可以对比月份、拆解销售变化，或汇总半年经营情况。' :
     '可查询 2023 年 11 月至 2025 年 4 月的订单和退款。';
+  if (offline && !dual) $('#welcome p').textContent = '用 2025 年演示订单查看经营趋势、商品排行和品类占比。';
   $('#notice').hidden = !dual;
   $('#notice').textContent = mainModel ?
     'MainAgent · ' + mainModel + '　问题、近期对话及有限查询结果将发送至配置的 API。' :
@@ -29,9 +31,19 @@ async function check() {
   try {
     const data = await (await fetch('/api/status')).json();
     mainModel = data.main;
+    if (data.offline) {
+      $('#dual').disabled = true;
+      $('#dual').title = '内置分析仅支持本地查询';
+      $('.hint').textContent = 'Enter 发送　·　Shift + Enter 换行　·　金额单位见图表';
+    }
+    if (offline !== !!data.offline) {
+      offline = !!data.offline;
+      if (!current.turns.length) samples();
+      suggestions(current);
+    }
     mode();
     status.classList.toggle('on', data.online);
-    status.textContent = data.model + (data.online ? ' · 本地在线' : ' · 未连接');
+    status.textContent = offline ? '内置分析 · 离线可用' : data.model + (data.online ? ' · 本地在线' : ' · 未连接');
   } catch {
     status.classList.remove('on');
     status.textContent = '网页服务已离线';
@@ -52,6 +64,7 @@ function show(chat) {
   $('#welcome').hidden = !!chat.turns.length;
   if (!chat.turns.length) samples();
   suggestions(chat);
+  window.resultCharts?.clear();
   log.replaceChildren();
   for (const turn of chat.turns) render(turn);
   scrollArea.scrollTop = scrollArea.scrollHeight;
@@ -236,6 +249,7 @@ function renderTool(data) {
       row.forEach(value => el(tr, 'td', value ?? 'NULL'));
     }
     if (!rows.length) el(log, 'div', '没有匹配记录');
+    else if (data.visualization) window.resultCharts?.mount(table.parentElement, data.visualization);
   }
 }
 
@@ -309,11 +323,16 @@ const questions = [
    ['订单分析','统计2024年上半年每月订单数，哪个月订单最多？'],
    ['月份对比','对比2024年1月和6月的订单数、实付、退款和净销售额。']]
 ];
+const analysisExamples = [
+  [['月度趋势','最近三个完整月走势如何'], ['商品排行','2025年商品销量前5名'], ['品类占比','全年各品类净额占比']],
+  [['用户复购','2025年期间复购率'], ['地区分析','各地区购买人数和客单价'], ['退款分析','哪个品类退款金额率最高']]
+];
 let page = 0;
 function samples() {
   const list = $('#samples');
   list.replaceChildren();
-  questions[Number(current.dual)*2 + page].forEach(([label,q],i) => {
+  const examples = offline && !current.dual ? analysisExamples[page] : questions[Number(current.dual)*2 + page];
+  examples.forEach(([label,q],i) => {
     const b = el(list,'button');
     for (const name of [['sales','order','trend'][i],'arrow']) {
       const icon = $('#send svg').cloneNode(true);
@@ -330,7 +349,7 @@ function suggestions(chat) {
   box.replaceChildren();
   box.hidden = !last || busy;
   if (box.hidden) return;
-  const prompts = last.data?.error ? [last.q] :
+  const prompts = last.data?.error ? [last.q] : offline ? analysisExamples[0].map(item => item[1]) :
     /2025年3月净销售额/.test(last.q) ? ['那4月呢？','改成退款金额','2025年4月比3月净销售额下降了百分之多少？'] :
     ['2025年3月净销售额是多少，单位分？','按月统计2024年上半年的订单数。'];
   for (const q of prompts.filter(q => q !== last.q || last.data?.error)) {

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" role="img" aria-labelledby="title desc">
   <title id="title">DataPilot-Agent 查询流程</title>
-  <desc id="desc">ChatSession 和 Team 解析指标和月份，由模型或内置模板生成 SQL，命中缓存或只读查询后检查结果。可修复错误在预算内返回生成阶段。</desc>
+  <desc id="desc">ChatSession 和 Team 解析指标和月份，由模型或内置模板生成 SQL，命中缓存或只读查询后检查结果。网页按指标和单位生成可选图表。可修复错误在预算内返回生成阶段。</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
       <path d="M0 0 L8 4 L0 8 Z" fill="#506987"/>
@@ -38,6 +38,6 @@
     <text x="842" y="149">核对业务结果</text>
     <text x="580" y="35" font-size="15">可修复且预算充足</text>
     <text x="875" y="201" font-size="16">通过</text>
-    <text x="842" y="261" fill="#fff" font-weight="bold">返回表格</text>
+    <text x="842" y="261" fill="#fff" font-weight="bold">表格与可选图表</text>
   </g>
 </svg>
