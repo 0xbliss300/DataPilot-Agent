@@ -1,115 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="868" viewBox="0 0 1080 868" role="img" aria-labelledby="title desc">
-  <title id="title">DataPilot-Agent 整体架构与查询路径</title>
-  <desc id="desc">主模型经 SalesTool 委派查询，多月任务由 PlannerAgent 拆解，两月经营分析按品类和商品编号逐层核对。命令行经 SalesTool 进入 ChatSession。UserProxyAgent 将请求交给 SQLAnalystAgent，由 AgentTeam 编排澄清、生成和只读执行。显式选择内置分析时由受控模板组装查询。本机网页从独立会话库恢复历史，按授权和数据版本检查追问条件，在表格基础上为已核验指标生成可选图表，两月查询由 VerifierAgent 核对后返回。</desc>
-  <defs>
-    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#46617f"/></marker>
-    <marker id="retry" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#aa5619"/></marker>
-    <style>
-      text {font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;text-anchor:middle;fill:#162f4b;font-size:18px}
-      .name {font-size:22px;font-weight:700}
-      .note {fill:#415972;font-size:17px}
-      .section {text-anchor:start;font-size:19px;font-weight:700}
-      .call {fill:none;stroke:#46617f;stroke-width:2.3;stroke-linejoin:round;marker-end:url(#arrow)}
-      .retry {fill:none;stroke:#aa5619;stroke-width:2.3;stroke-dasharray:7 5;marker-end:url(#retry)}
-      .route {font-size:16px;fill:#3a5473}
-    </style>
-  </defs>
-  <rect width="1080" height="868" rx="18" fill="#f5f8fc"/>
-  <rect x="18" y="16" width="1044" height="310" rx="16" fill="#e8efff"/>
-  <rect x="18" y="346" width="1044" height="502" rx="16" fill="#e1f4f1"/>
-  <text class="section" x="46" y="53" style="fill:#294fa2">01　入口与任务调度</text>
-  <text class="section" x="46" y="384" style="fill:#09685f">02　SQL 专家与只读执行</text>
-  <path class="call" d="M722 46H762"/>
-  <text x="796" y="52" class="route">调用</text>
-  <path class="retry" d="M852 46H892"/>
-  <text x="961" y="52" class="route">有限重试</text>
-
-  <!-- 主模型可直接委派，也可先拆解多月计划。 -->
-  <path class="call" d="M291 117H405"/>
-  <path class="call" d="M675 117H778"/>
-  <text class="route" x="727" y="99">多月计划</text>
-  <path class="call" d="M905 158V224"/>
-  <text class="route" x="960" y="197">逐项查询</text>
-  <path class="call" d="M622 158V191H823V224"/>
-  <text class="route" x="712" y="182">单项查询或两月对比</text>
-  <path class="call" d="M778 265H675"/>
-  <path class="call" d="M291 265H405"/>
-  <text class="route" x="348" y="250">直接调用</text>
-  <path class="call" d="M540 306V366H408V404"/>
-  <text class="route" x="652" y="358">为每个问题创建请求</text>
-
-  <!-- SQLAnalystAgent.receive 将控制权交给 AgentTeam.run。 -->
-  <path class="call" d="M536 445H713"/>
-  <text class="route" x="625" y="431">转交请求</text>
-  <path class="call" d="M849 486V516H180V552"/>
-  <text class="route" x="510" y="506">AgentTeam.run 按以下顺序编排一次查询</text>
-  <path class="call" d="M315 593H405"/>
-  <text class="route" x="360" y="579">条件齐全</text>
-  <path class="call" d="M675 593H765"/>
-  <text class="route" x="720" y="579">候选 SQL</text>
-  <path class="retry" d="M805 634V663H540V634"/>
-  <text x="673" y="686" style="font-size:16px;fill:#97490e">可修复错误，携带反馈重新生成</text>
-  <path class="call" d="M180 634V728"/>
-  <path class="call" d="M950 634V699H540V728"/>
-  <path class="call" d="M900 699V728"/>
-  <text class="route" x="951" y="720">普通查询</text>
-  <text class="route" x="483" y="720">两月对比</text>
-  <circle cx="900" cy="699" r="4" fill="#46617f"/>
-  <g transform="translate(168 117)">
-    <rect x="-123" y="-41" width="246" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">UserProxyAgent</text><text class="note" y="23">接收对话请求</text>
-  </g>
-  <g transform="translate(540 117)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">MainAgent</text><text class="note" y="23">直接回答、澄清或选工具</text>
-  </g>
-  <g transform="translate(905 117)">
-    <rect x="-127" y="-41" width="254" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">PlannerAgent</text><text class="note" y="23">拆分指标，逐层下钻与对账</text>
-  </g>
-  <g transform="translate(168 265)">
-    <rect x="-123" y="-41" width="246" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">命令行 / Python</text><text class="note" y="23">命令行经 SalesTool 查询</text>
-  </g>
-  <g transform="translate(540 265)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">ChatSession</text><text class="note" y="23">维护会话，装配查询请求</text>
-  </g>
-  <g transform="translate(905 265)">
-    <rect x="-127" y="-41" width="254" height="82" rx="12" fill="white" stroke="#9eb7e8" stroke-width="1.6"/>
-    <text class="name" y="-4">SalesTool</text><text class="note" y="23">提交子问题，复用同轮结果</text>
-  </g>
-  <g transform="translate(408 445)">
-    <rect x="-128" y="-41" width="256" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">UserProxyAgent</text><text class="note" y="23">代理本次 SQL 请求</text>
-  </g>
-  <g transform="translate(849 445)">
-    <rect x="-136" y="-41" width="272" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">SQLAnalystAgent</text><text class="note" y="23">接收请求，启动 AgentTeam</text>
-  </g>
-  <g transform="translate(180 593)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">ClarifierAgent</text><text class="note" y="23">检查权限、指标和时间范围</text>
-  </g>
-  <g transform="translate(540 593)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">SQLAnalystAgent</text><text class="note" y="23">模型生成或内置指标查询</text>
-  </g>
-  <g transform="translate(900 593)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">SQLAction</text><text class="note" y="23">候选诊断、缓存与只读执行</text>
-  </g>
-  <g transform="translate(180 769)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">提前返回</text><text class="note" y="23">请求补充条件或说明限制</text>
-  </g>
-  <g transform="translate(540 769)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">VerifierAgent</text><text class="note" y="23">参考核对与隔离探针</text>
-  </g>
-  <g transform="translate(900 769)">
-    <rect x="-135" y="-41" width="270" height="82" rx="12" fill="white" stroke="#87c6bd" stroke-width="1.6"/>
-    <text class="name" y="-4">RenderAction</text><text class="note" y="23">输出结果表格或空结果</text>
-  </g>
-  <text x="540" y="836" class="note">网页将消息、确认条件和报告保存到独立会话库，重启后按权限与数据版本恢复。</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="492" viewBox="0 0 1080 492" role="img" aria-labelledby="title desc">
+<title id="title">从业务问题到可复查的报告</title><desc id="desc">01   本机网页 / 命令行，业务问题 · 连续追问 → 02   调度与工具，MainAgent 可选 · SalesTool → 03   ChatSession，三层记忆 · 追问澄清 → 04   分析与规划，PlannerAgent 按需拆解 → 05   只读执行与核对，SQLAnalystAgent · VerifierAgent → 06   结果快照，图表 · 报告 · 历史恢复</desc>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#13796f"/></marker><marker id="b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#b65415"/></marker></defs>
+<rect width="1080" height="492" rx="20" fill="#f1f6f8"/>
+<g font-family="Microsoft YaHei,PingFang SC,sans-serif" fill="#133450">
+<text x="33" y="47" font-size="26" font-weight="bold">从业务问题到可复查的报告</text>
+<text x="1044" y="46" text-anchor="end" font-size="17" fill="#13796f">DATAPILOT   /   01</text>
+<g transform="translate(32 76)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">01   本机网页 / 命令行</text><text x="152" y="73" text-anchor="middle" font-size="17">业务问题 · 连续追问</text></g>
+<g transform="translate(388 76)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">02   调度与工具</text><text x="152" y="73" text-anchor="middle" font-size="17">MainAgent 可选 · SalesTool</text></g>
+<g transform="translate(744 76)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">03   ChatSession</text><text x="152" y="73" text-anchor="middle" font-size="17">三层记忆 · 追问澄清</text></g>
+<g transform="translate(744 264)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">04   分析与规划</text><text x="152" y="73" text-anchor="middle" font-size="17">PlannerAgent 按需拆解</text></g>
+<g transform="translate(388 264)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">05   只读执行与核对</text><text x="152" y="73" text-anchor="middle" font-size="17">SQLAnalystAgent · VerifierAgent</text></g>
+<g transform="translate(32 264)"><rect width="304" height="100" rx="12" fill="#cef1e7" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">06   结果快照</text><text x="152" y="73" text-anchor="middle" font-size="17">图表 · 报告 · 历史恢复</text></g>
+<g stroke="#13796f" stroke-width="3" fill="none" marker-end="url(#a)"><path d="M337 126H382"/><path d="M693 126H738"/><path d="M896 177V258"/><path d="M743 314H698"/><path d="M387 314H342"/></g>
+<path d="M540 264V181" stroke="#b65415" stroke-width="3" stroke-dasharray="6 5" marker-end="url(#b)"/>
+<text x="518" y="228" text-anchor="end" font-size="18" fill="#a2460c">执行或核对失败时有限修复</text>
+<rect x="32" y="388" width="1016" height="82" rx="12" fill="#133450"/>
+<g fill="white" font-size="17"><text x="54" y="421">MiddlewarePipeline 贯穿动作执行，检查权限、预算和终态。追踪记录耗时、调用和查库次数。</text>
+<text x="54" y="451">会话层保留近期对话和业务条件，执行记忆仅在当前根请求内复用。网页历史单独保存在本机。</text></g></g></svg>

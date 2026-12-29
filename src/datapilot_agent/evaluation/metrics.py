@@ -38,3 +38,32 @@ def summarize(rows):
                 categories={c: scores([r for r in sql if r["category"] == c])
                             for c in sorted({r["category"] for r in sql})},
                 holdout=scores([r for r in sql if r.get("holdout")]))
+
+
+def grouped_metrics(rows):
+    """按任务类别统计。正确、错答和未答只计算查询轮，澄清与拒绝单独评分。"""
+    def group(name, tasks):
+        turns = [t for row in tasks for t in row["turns"]]
+        queries = [t for t in turns if t["action"] == "query"]
+        attempts = [a for t in queries for a in t.get("attempts", ())]
+        summary = summarize(tasks)
+        rates, cost = summary["rates"], summary["cost"]
+        for key in ("input_tokens", "output_tokens", "replans"):
+            cost[key] = sum(t[key] for t in turns) if all(t.get(key) is not None for t in turns) else None
+        correct = sum(t["final"] for t in queries)
+        # 候选成功含缓存复用，实际查库仅看 queries。缓存分母是动作次数。
+        lookups = cost["queries"] + cost["hits"]
+        return dict(category=name, tasks=len(tasks), passed=sum(t["final"] for t in tasks),
+                    turns=len(turns), query_turns=len(queries), correct=correct,
+                    wrong=rates["wrong"]["hits"], unanswered=rates["unanswered"]["hits"],
+                    candidate_successes=sum(a["status"] == "SUCCESS" for a in attempts), candidates=len(attempts),
+                    mean_ms=round(sum(t["ms"] for t in turns)/len(turns), 3) if turns else None,
+                    p50_ms=summary["p50_ms"], p95_ms=summary["p95_ms"], **cost,
+                    calls_per_turn=round(cost["calls"]/len(turns), 3) if turns else None,
+                    calls_per_correct=round(cost["calls"]/correct, 3) if correct else None,
+                    hit_rate=round(cost["hits"]/lookups, 5) if lookups else None,
+                    rates=rates)
+
+    return [group("all", rows)] + [
+        group(c, [r for r in rows if r["category"] == c]) for c in sorted({r["category"] for r in rows})
+    ]

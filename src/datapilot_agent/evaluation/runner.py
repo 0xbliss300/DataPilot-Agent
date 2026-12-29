@@ -37,6 +37,11 @@ def evaluate_turn(session, turn, path, snapshots):
     spans = session.tracer.spans[start:]
     usage = [s.get(k) for s in spans if s["stage"]=="llm.generate" and s.get("executed")
              for k in ("input_tokens","output_tokens")]
+    # 旧评测只保存总量。缺报时分项保留未知，避免以零扭曲成本统计。
+    def tokens(offset):
+        values = usage[offset::2]
+        return sum(values) if len(values) == state.llm_calls and None not in values else None
+
     action, stop = turn["action"], state.stop_reason
     first = candidates[0][1] if candidates else None
     sql, last, error = candidates[-1] if candidates else ("", None, "")
@@ -79,6 +84,8 @@ def evaluate_turn(session, turn, path, snapshots):
                 failure=failure, calls=state.llm_calls, queries=state.sql_executions,
                 hits=state.cache_hits, probes=state.probe_calls, ms=ms,
                 references=sum(s.get("sql_purpose")=="reference" for s in spans),
+                input_tokens=tokens(0), output_tokens=tokens(1),
+                replans=sum(s["stage"] == "planner.replan" for s in spans),
                 tokens=sum(usage) if None not in usage and len(usage)==2*state.llm_calls else None,
                 snapshots=scores, snapshot=all(scores.values()) if scores else None)
 

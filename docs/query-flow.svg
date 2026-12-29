@@ -1,43 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" role="img" aria-labelledby="title desc">
-  <title id="title">DataPilot-Agent 查询流程</title>
-  <desc id="desc">Web 先核对历史的权限与数据版本，ChatSession 和 Team 解析指标和月份，由模型或内置模板生成 SQL，命中缓存或只读查询后检查结果。经营变化按总览、品类和商品逐层对账，已核验结果可生成图表与报告。可修复错误在预算内返回生成阶段。</desc>
-  <defs>
-    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-      <path d="M0 0 L8 4 L0 8 Z" fill="#506987"/>
-    </marker>
-  </defs>
-  <rect width="960" height="320" rx="16" fill="#f6f8fc"/>
-  <g fill="none" stroke="#506987" stroke-width="2" marker-end="url(#arrow)">
-    <path d="M202 72 V111"/>
-    <path d="M202 164 V203"/>
-    <path d="M374 230 H405 V90 H447"/>
-    <path d="M374 230 H447"/>
-    <path d="M686 90 H718 V142 H750"/>
-    <path d="M686 230 H718 V142 H750"/>
-    <path d="M842 168 V224"/>
-    <path d="M842 116 V14 H391 V139 H378" stroke-dasharray="5 4"/>
-  </g>
-  <g fill="#fff" stroke="#afc2dc" stroke-width="1.5">
-    <rect x="30" y="22" width="344" height="50" rx="10"/>
-    <rect x="30" y="114" width="344" height="50" rx="10"/>
-    <rect x="30" y="206" width="344" height="50" rx="10"/>
-    <rect x="450" y="43" width="236" height="94" rx="10" fill="#e3f6ef" stroke="#68b8a4"/>
-    <rect x="450" y="173" width="236" height="114" rx="10" fill="#e8efff" stroke="#8aa9e4"/>
-    <rect x="754" y="116" width="176" height="52" rx="10"/>
-    <rect x="754" y="228" width="176" height="52" rx="10" fill="#214c83" stroke="#214c83"/>
-  </g>
-  <g font-family="system-ui, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" font-size="20" fill="#182f4b">
-    <text x="202" y="54">恢复已确认条件，解析问题</text>
-    <text x="202" y="146">模型生成 SQL 或选择内置模板</text>
-    <text x="202" y="238">校验响应、诊断 SQL 并检查缓存</text>
-    <text x="568" y="81" fill="#116651" font-weight="bold">命中缓存</text>
-    <text x="568" y="114">复用查询结果</text>
-    <text x="568" y="207" fill="#234f9b" font-weight="bold">未命中缓存</text>
-    <text x="568" y="239">只读查询 SQLite</text>
-    <text x="568" y="267">并缓存结果</text>
-    <text x="842" y="149">核对金额与分组</text>
-    <text x="580" y="35" font-size="15">可修复且预算充足</text>
-    <text x="875" y="201" font-size="16">通过</text>
-    <text x="842" y="261" fill="#fff" font-weight="bold">展示与历史快照</text>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="492" viewBox="0 0 1080 492" role="img" aria-labelledby="title desc">
+<title id="title">单次查询与有限修复</title><desc id="desc">01   明确问题，澄清条件 · 核对权限 → 02   SQLAnalystAgent，授权字段 · 指标口径 → 03   MiddlewarePipeline，响应完整性 · 请求预算 → 04   SQLAction，同请求缓存 / 只读查询 → 05   VerifierAgent，按策略核对参考结果 → 06   RenderAction，表格 · 摘要 · 风险提示</desc>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#13796f"/></marker><marker id="b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#b65415"/></marker></defs>
+<rect width="1080" height="492" rx="20" fill="#f1f6f8"/>
+<g font-family="Microsoft YaHei,PingFang SC,sans-serif" fill="#133450">
+<text x="33" y="47" font-size="26" font-weight="bold">单次查询与有限修复</text>
+<text x="1044" y="46" text-anchor="end" font-size="17" fill="#13796f">DATAPILOT   /   02</text>
+<g transform="translate(32 76)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">01   明确问题</text><text x="152" y="73" text-anchor="middle" font-size="17">澄清条件 · 核对权限</text></g>
+<g transform="translate(388 76)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">02   SQLAnalystAgent</text><text x="152" y="73" text-anchor="middle" font-size="17">授权字段 · 指标口径</text></g>
+<g transform="translate(744 76)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">03   MiddlewarePipeline</text><text x="152" y="73" text-anchor="middle" font-size="17">响应完整性 · 请求预算</text></g>
+<g transform="translate(744 264)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">04   SQLAction</text><text x="152" y="73" text-anchor="middle" font-size="17">同请求缓存 / 只读查询</text></g>
+<g transform="translate(388 264)"><rect width="304" height="100" rx="12" fill="white" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">05   VerifierAgent</text><text x="152" y="73" text-anchor="middle" font-size="17">按策略核对参考结果</text></g>
+<g transform="translate(32 264)"><rect width="304" height="100" rx="12" fill="#cef1e7" stroke="#acc8cf"/><text x="152" y="41" text-anchor="middle" font-size="21" font-weight="bold">06   RenderAction</text><text x="152" y="73" text-anchor="middle" font-size="17">表格 · 摘要 · 风险提示</text></g>
+<g stroke="#13796f" stroke-width="3" fill="none" marker-end="url(#a)"><path d="M337 126H382"/><path d="M693 126H738"/><path d="M896 177V258"/><path d="M743 314H698"/><path d="M387 314H342"/></g>
+<path d="M540 264V181" stroke="#b65415" stroke-width="3" stroke-dasharray="6 5" marker-end="url(#b)"/>
+<text x="518" y="228" text-anchor="end" font-size="18" fill="#a2460c">可修复且有剩余预算时重新生成</text>
+<rect x="32" y="388" width="1016" height="82" rx="12" fill="#133450"/>
+<g fill="white" font-size="17"><text x="54" y="421">缓存未命中时访问 SQLite，限制资源、耗时和行数。参考查询同样受权限约束。</text>
+<text x="54" y="451">重复错误或预算耗尽时停止修复，按任务策略返回终态或已核对的参考结果。</text></g></g></svg>

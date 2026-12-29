@@ -210,6 +210,8 @@ DataPilot-Agent/
 ├── contracts/v1/                   # 离线接口契约 JSON Schema 与固定样例（对齐 DataPilot-RL）
 ├── docs/                           # 架构与流程图资源
 │   ├── agent-architecture.svg      # 多智能体整体架构与双路径调用图
+│   ├── project-summary.md          # 一页项目复盘
+│   ├── failure-cases.md            # 五个失败案例与回归依据
 │   └── query-flow.svg              # SQL 专家查询、校验与有限重试流程图
 ├── src/datapilot_agent/            # 核心框架源码
 │   ├── core/                       # ConversableAgent、Team 编排、RunState、Context、Middleware 与预算
@@ -311,7 +313,7 @@ DataPilot-Agent/
 | 配置项 | 离线演示与回归测试 | 本机 SQL 模型模式 | 远程 API / 双模型网页模式 |
 | :--- | :--- | :--- | :--- |
 | **Python 环境** | Python 3.11+（推荐 Conda） | Python 3.11+（推荐 Conda） | Python 3.11+（推荐 Conda） |
-| **硬件依赖** | 仅 CPU，无需 GPU | 需另启本机推理服务（如 `DataPilot-RL` / `vLLM`，通常需 GPU） | 仅 CPU，需可访问 HTTPS 模型接口 |
+| **硬件依赖** | 仅 CPU，无需 GPU | 需另启本机推理服务（如 `DataPilot-RL` / `vLLM`，通常需 GPU） | 远程调用需 HTTPS 接口，双模型还需本机 SQL 服务 |
 | **模型与密钥** | 无需模型权重或 API Key（内置 Mock） | 回环地址推理服务（`127.0.0.1`），无需外部密钥 | OpenAI / Anthropic 兼容 API Key；双模型主模型需支持 `tools` / `tool_calls` |
 | **适用入口** | `scripts/demo.py`、`scripts/trace.py` | `scripts/chat.py`、`scripts/web_chat.py`（本地查询模式） | `scripts/chat.py`、`scripts/web_chat.py`（双模型对话模式） |
 
@@ -412,6 +414,16 @@ Web 入口同时读取 `configs/default.yaml` 的 `persistence` 分组。以下�
 ---
 
 ## 快速开始
+
+安装后无需复制 `.env` 即可完成以下离线流程。启动网页后打开 `http://127.0.0.1:7860`，输入“对比最近两个完整月，净销售额为什么下降？哪些品类影响最大？继续分析下降最多品类的前三款商品。”，可查看图表、下载报告并在重启后恢复历史。
+
+```bash
+python -X utf8 scripts/demo.py
+python -X utf8 scripts/trace.py show --last --format text
+python -X utf8 -m datapilot_agent.evaluation --suite sample
+python -X utf8 scripts/init_demo_db.py --dataset commerce
+python -X utf8 scripts/web_chat.py --dataset commerce --offline-analysis
+```
 
 ### 第一步：在 CPU 上运行离线演示
 
@@ -640,6 +652,20 @@ print(session.ask("那 4 月呢？"))
 
 默认分析窗口为演示数据年。支持明确年月、季度、半年和最近 1～12 个完整月。分母为零显示“不可计算”，缺月或前月缺失显示“缺数据”。内置分析只处理已定义的指标和粒度，复杂筛选、按排名指代和连续下钻仍有限制。金额先以整数分计算，展示为元。
 
+### Day12 最终验收
+
+2026-12-29 在 Windows、Python 3.11.18 上复测。六表使用同一套 60 项任务，每次共 70 轮。正确、错答、未答只统计查询轮，任务通过数另含控制任务。P95 按所有根请求计算，包括澄清与拒绝。
+
+| 数据与路径 | 任务通过 | 正确 / 错答 / 未答 | 多轮完成 | 调用 / 查库 | P95 毫秒 |
+| :--- | :---: | :---: | :---: | :---: | ---: |
+| day052-v1/A 两表固定 SQL | 36/36 | 36 / 0 / 0 | — | 0 / 36 | 0.886 |
+| demo-3 公开回放 | 2/3 | 2 / 1 / 0 | — | 4 / 4 | 5.507 |
+| commerce-v1 固定回放 | 60/60 | 58 / 0 / 0 | 10/10 | 58 / 116 | 25.129 |
+| commerce-v1 内置分析 | 60/60 | 58 / 0 / 0 | 10/10 | 0 / 58 | 13.882 |
+| commerce-v1 本机模型（Day07 历史） | 17/60 | 11 / 0 / 47 | 3/10 | 95 / 83 | 13,189.117 |
+
+两表固定 SQL 以历史人工期望核对结果，仅计只读执行时间。回放调用为模拟请求。内置分析覆盖受支持的业务口径。本轮本机模型服务未连接，真实模型数据取自 12 月 28 日，双模型未重测。公开仓库包含三题样例、六表建库与离线分析，完整题库、浏览器回归脚本和原始报告仅在开发环境保留。详见 `docs/project-summary.md` 和 `docs/failure-cases.md`。
+
 ### Day07 六表基线
 
 2026-12-28 使用 `commerce-v1`、本机 `sft-v3-e2`、`sql-local-v1`、策略 F、每题最多生成两次。40 道 SQL 单题按四类各 10 道，另有 10 段多轮任务和 10 道澄清或拒绝题。10 道留出单题未用于提示调试。除基础库外，候选还要在分次退款、同额、跨月、零金额与空月、并列、复购六份数据上复用同一条 SQL。
@@ -863,7 +889,7 @@ python -X utf8 -m datapilot_agent.evaluation --limit 1
 python -X utf8 -m datapilot_agent.evaluation --resume RUN_ID
 ```
 
-本地报告位于 `reports/agent-eval/<run_id>/`，包含运行清单、逐题 JSONL、失败记录、汇总 JSON 与中文报告。仅复用配置、题库和快照一致的完整任务，配置发生变化时新建目录。多轮按完整会话计分。模型调用、查库、参考、缓存和探针单独计数，缺失 Token 标记未知。完整题库和原始记录仅本地保留。
+本地报告位于 `reports/agent-eval/<run_id>/`，包含运行清单、逐题 JSONL、失败记录、汇总 JSON 与中文报告。仅复用配置、题库和快照一致的完整任务，配置发生变化时新建目录。多轮按完整会话计分。模型调用、查库、参考、缓存和探针单独计数，缺失 Token 标记未知。`summary.json` 的 `groups` 按类别列出任务、查询轮、候选结果、耗时、缓存和调用成本。`candidate_successes` 含缓存复用，`queries` 仅计实际查库，`all` 表示整体。完整题库和原始记录仅本地保留。
 
 公开仓库可通过离线演示和追踪查询检查安装、只读执行与结果渲染，无需模型服务或密钥。
 
@@ -877,6 +903,9 @@ python -X utf8 scripts/trace.py show --last --format text
 以下命令仅适用于保留本地测试集和配套评测脚本的开发环境。先运行 `python -m pip install -e ".[test]"` 安装测试依赖。
 
 ```bash
+# 最终验收的退款、空值、追问恢复和分组统计
+python -X utf8 -m unittest tests.test_day12 -v
+
 # 六表 60 个任务。依次运行固定响应、内置查询、本机模型
 python -X utf8 -m datapilot_agent.evaluation --suite commerce
 python -X utf8 -m datapilot_agent.evaluation --suite commerce --provider templates
